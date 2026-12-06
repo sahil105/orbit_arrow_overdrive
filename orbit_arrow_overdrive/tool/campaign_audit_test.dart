@@ -33,6 +33,7 @@ OrbitGame fork(OrbitGame game, int frame) {
     ..time = game.time
     ..elapsedStage = game.elapsedStage
     ..angle = game.angle
+    ..reverseTravel = game.reverseTravel
     ..shieldAngle = game.shieldAngle
     ..freeze = game.freeze
     ..cooldown = game.cooldown

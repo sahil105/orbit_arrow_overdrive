@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 // Retain compatibility with Flutter versions before Material's package split.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -152,17 +154,20 @@ void main() {
       expect(angles[1], closeTo(angles[2], .025));
     }
   });
-  test('startup resumes the last paid stage without spending gems', () async {
-    final p = await profile();
-    p.unlocked = 101;
-    p.enteredThrough = 100;
-    p.lastCampaign = 101;
-    p.gems = 5;
-    final game = OrbitGame(p);
-    expect(game.level, 100);
-    expect(p.gems, 5);
-    game.dispose();
-  });
+  test(
+    'startup selects the highest unlocked stage without spending gems',
+    () async {
+      final p = await profile();
+      p.unlocked = 20;
+      p.enteredThrough = 19;
+      p.lastCampaign = 18;
+      p.gems = 5;
+      final game = OrbitGame(p);
+      expect(game.level, 20);
+      expect(p.gems, 5);
+      game.dispose();
+    },
+  );
 
   test('stage entry charges once and preserves existing access', () async {
     final p = await profile();
@@ -182,6 +187,30 @@ void main() {
     expect(p.stagePrice(101), 0);
   });
 
+  test('arena free, gem and VIP unlocks apply and persist correctly', () async {
+    final p = await profile();
+    expect(p.selectArenaTheme(ArenaTheme.tide), isTrue);
+    expect(p.selectArenaEffect(ArenaEffect.drift), isTrue);
+    expect(p.selectArenaEffect(ArenaEffect.sweep, buy: true), isFalse);
+    expect(p.selectArenaTheme(ArenaTheme.nebula, buy: true), isFalse);
+    p.gems = 2800;
+    expect(p.selectArenaTheme(ArenaTheme.nebula), isFalse);
+    expect(p.selectArenaTheme(ArenaTheme.nebula, buy: true), isTrue);
+    expect(p.selectArenaEffect(ArenaEffect.comets, buy: true), isTrue);
+    expect(p.selectArenaEffect(ArenaEffect.comets, buy: true), isTrue);
+    expect(p.gems, 0);
+    await p.save();
+    final saved = await profile();
+    expect(saved.activeArenaTheme, ArenaTheme.nebula);
+    expect(saved.activeArenaEffect, ArenaEffect.comets);
+    await saved.applyProducts({vipProduct});
+    expect(saved.selectArenaEffect(ArenaEffect.sweep), isTrue);
+    expect(saved.activeArenaEffect, ArenaEffect.sweep);
+    await saved.applyProducts({});
+    expect(saved.activeArenaEffect, ArenaEffect.stars);
+    expect(saved.ownsArenaEffect(ArenaEffect.comets), isTrue);
+  });
+
   test(
     'two first clears qualify for an ad, while VIP and test skip it',
     () async {
@@ -198,7 +227,7 @@ void main() {
       p.unlocked = 3;
       expect(p.enterStage(3), isTrue);
       expect(p.equipArrow(skins.last), isTrue);
-      expect(p.equipWheel(WheelSkin.prism), isFalse);
+      expect(p.equipWheel(WheelSkin.prism), isTrue);
       expect(p.gems, 0);
 
       final sandbox = Profile(testEdition: true)..clearsTowardAd = 2;
@@ -477,10 +506,79 @@ void main() {
     p.lastCampaign = 3;
     ready.complete();
     await tester.pump();
-    expect(find.byType(OrbitSplash), findsNothing);
-    expect(find.text('STAGE 003'), findsOneWidget);
+    expect(find.byType(GameScreen), findsNothing);
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(find.text('OVERDRIVE'), findsNothing);
+    expect(find.text('CAMPAIGN MAP'), findsOneWidget);
+    expect(find.text('Stages 1–10'), findsOneWidget);
+    final locked = find.widgetWithText(OutlinedButton, '4');
+    expect(tester.widget<OutlinedButton>(locked).onPressed, isNull);
+    await tester.tap(find.byTooltip('Next sector'));
+    await tester.pump();
+    expect(find.text('Stages 11–20'), findsOneWidget);
+    await tester.tap(find.byTooltip('Previous sector'));
+    await tester.pump();
+    expect(find.text('Stages 1–10'), findsOneWidget);
+    expect(find.text('CONTINUE STAGE 3'), findsOneWidget);
+    final game = tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((paint) => paint.painter)
+        .whereType<OrbitPainter>()
+        .single
+        .game;
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(game.angle, 0);
+    await tester.tap(find.widgetWithText(OutlinedButton, '3'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(game.angle, greaterThan(0));
+    expect(find.text('CONTINUE STAGE 3'), findsNothing);
+    game.phase = Phase.won;
+    game.updateHud();
+    await tester.pump();
+    expect(find.text('STAGE CLEARED'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final soundEnabled in [true, false]) {
+    testWidgets('splash impact sound respects sound=$soundEnabled', (
+      tester,
+    ) async {
+      const channel = MethodChannel('orbit_arrow/sound');
+      final calls = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final p = Profile()..sound = soundEnabled;
+      final startup = Completer<void>();
+      await tester.pumpWidget(OrbitApp(profile: p, startup: startup.future));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(
+        calls.map((call) => call.method),
+        soundEnabled ? ['preload'] : isEmpty,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (soundEnabled) {
+        expect(calls.map((call) => call.method), ['preload', 'play']);
+        expect(calls.last.arguments, 'hit');
+      } else {
+        expect(calls, isEmpty);
+      }
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(GameScreen), findsNothing);
+      expect(
+        calls.where((call) => call.method == 'play'),
+        hasLength(soundEnabled ? 1 : 0),
+      );
+      startup.complete();
+      await tester.pump();
+      expect(find.byType(GameScreen), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   test(
     'wheel purchases persist and equipping twice charges only once',
@@ -508,10 +606,12 @@ void main() {
       ..unlocked = 2
       ..clearsTowardAd = 2;
     await tester.pumpWidget(OrbitApp(profile: p));
-    await tester.tap(find.text('STAGE 001'));
+    await tester.tap(find.text('STAGES'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.text('2'));
+    await tester.tap(
+      find.descendant(of: find.byType(AlertDialog), matching: find.text('2')),
+    );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump(const Duration(milliseconds: 400));
@@ -523,6 +623,28 @@ void main() {
     expect(find.text('STAGE 002'), findsOneWidget);
     expect(p.gems, 5);
     expect(p.clearsTowardAd, 0);
+    await tester.pumpWidget(const SizedBox());
+    await p.save();
+  });
+
+  testWidgets('cold start highlights Stage 20 and only charges when played', (
+    tester,
+  ) async {
+    final p = Profile()
+      ..unlocked = 20
+      ..enteredThrough = 19
+      ..lastCampaign = 18
+      ..gems = 10;
+    await tester.pumpWidget(OrbitApp(profile: p));
+    expect(find.text('Stages 11–20'), findsOneWidget);
+    final play = find.text('CONTINUE STAGE 20 · 5 💎');
+    expect(play, findsOneWidget);
+    expect(p.gems, 10);
+    await tester.tap(play);
+    await tester.pump();
+    expect(find.text('STAGE 020'), findsOneWidget);
+    expect(p.gems, 5);
+    expect(p.lastCampaign, 20);
     await tester.pumpWidget(const SizedBox());
     await p.save();
   });
@@ -576,7 +698,9 @@ void main() {
     await p.save();
   });
 
-  testWidgets('Armory cannot open during a pending retry ad', (tester) async {
+  testWidgets('campaign map cannot open during a pending retry ad', (
+    tester,
+  ) async {
     final p = Profile();
     final ad = Completer<bool>();
     await tester.pumpWidget(
@@ -597,13 +721,17 @@ void main() {
     await tester.pump();
 
     await tester.tap(find.text('RETRY · AD BREAK'));
-    await tester.tap(find.text('ARROW ARMORY'));
+    await tester.tap(find.text('BACK TO MAP'));
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.byType(AlertDialog), findsNothing);
 
     ad.complete(true);
     await tester.pump();
     expect(game.phase, Phase.playing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
+    await tester.pump();
+    await tester.tap(find.text('BACK TO MAP'));
+    await tester.pump();
     await tester.tap(find.text('ARMORY'));
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.byType(AlertDialog), findsOneWidget);
@@ -614,6 +742,64 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await p.save();
   });
+
+  for (final callbackBeforeResume in [true, false]) {
+    testWidgets(
+      'retry wheel rotates after ad, callback before resume=$callbackBeforeResume',
+      (tester) async {
+        final p = Profile();
+        final ad = Completer<bool>();
+        await tester.pumpWidget(
+          OrbitApp(
+            profile: p,
+            commerce: CommerceHooks(campaignAd: () => ad.future),
+          ),
+        );
+        await tester.tap(find.text('PLAY STAGE 1'));
+        await tester.pump();
+        final game = tester
+            .widgetList<CustomPaint>(find.byType(CustomPaint))
+            .map((paint) => paint.painter)
+            .whereType<OrbitPainter>()
+            .single
+            .game;
+        game.phase = Phase.lost;
+        game.campaignRetries = 3;
+        game.updateHud();
+        await tester.pump();
+        await tester.tap(find.text('RETRY · AD BREAK'));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump();
+        if (callbackBeforeResume) {
+          ad.complete(true);
+          await tester.pump();
+          expect(game.active, isFalse);
+          expect(game.angle, 0);
+        }
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        if (!callbackBeforeResume) ad.complete(true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(game.phase, Phase.playing);
+        expect(game.active, isTrue);
+        expect(game.angle, greaterThan(0));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pump();
+        expect(find.text('PAUSED'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+        await p.save();
+      },
+    );
+  }
 
   testWidgets('eighth failure offers a skip that requires an earned reward', (
     tester,
@@ -681,31 +867,73 @@ void main() {
     );
   });
 
-  test('premium cosmetics charge once and Royal Comet requires VIP', () async {
-    final p = await profile();
-    final nova = skins.firstWhere((skin) => skin.id == 'nova');
-    final royal = skins.firstWhere((skin) => skin.id == 'royal');
-    p.gems = 3000;
-    expect(p.equipArrow(royal), isFalse);
-    expect(p.equipArrow(nova), isTrue);
-    expect(p.equipWheel(WheelSkin.singularity), isTrue);
-    expect(p.gems, 0);
-    await p.save();
-    final reloaded = await profile();
-    expect(reloaded.equipped, nova.id);
-    expect(reloaded.equipArrow(nova), isTrue);
-    expect(reloaded.equippedWheel, WheelSkin.singularity);
-    expect(reloaded.equipWheel(WheelSkin.singularity), isTrue);
-    reloaded.applyProducts({vipProduct});
-    expect(reloaded.equipArrow(royal), isTrue);
-    expect(reloaded.equipWheel(WheelSkin.solar), isFalse);
-    reloaded.gems = WheelSkin.solar.price;
-    expect(reloaded.equipWheel(WheelSkin.solar), isTrue);
-    expect(reloaded.gems, 0);
-    reloaded.applyProducts({});
-    expect(reloaded.equipped, 'cyber');
-    await reloaded.save();
+  test('reverse wheels complete a full turn before changing direction', () {
+    final game = OrbitGame(Profile(testEdition: true))..startCampaign(7);
+    addTearDown(game.dispose);
+    expect(game.stage.motion, Motion.reverse);
+    game.tick(Duration.zero);
+    var previous = game.angle;
+    var forwardTravel = 0.0;
+    var backwardTravel = 0.0;
+    for (var frame = 1; frame <= 750; frame++) {
+      game.tick(Duration(milliseconds: 10 * frame));
+      final travel = angleGap(game.angle, previous);
+      previous = game.angle;
+      if (travel < 0) {
+        backwardTravel -= travel;
+      } else if (backwardTravel > 0) {
+        break;
+      } else {
+        forwardTravel += travel;
+      }
+    }
+    expect(forwardTravel, closeTo(tau, .03));
+    expect(backwardTravel, closeTo(tau, .03));
   });
+
+  test(
+    'VIP equips every cosmetic at zero gems and saves the arena theme',
+    () async {
+      final p = await profile();
+      final nova = skins.firstWhere((skin) => skin.id == 'nova');
+      final royal = skins.firstWhere((skin) => skin.id == 'royal');
+      p.gems = 3000;
+      expect(p.equipArrow(royal), isFalse);
+      expect(p.equipArrow(nova), isTrue);
+      expect(p.equipWheel(WheelSkin.singularity), isTrue);
+      expect(p.gems, 0);
+      await p.save();
+      final reloaded = await profile();
+      expect(reloaded.equipped, nova.id);
+      expect(reloaded.equipArrow(nova), isTrue);
+      expect(reloaded.equippedWheel, WheelSkin.singularity);
+      expect(reloaded.equipWheel(WheelSkin.singularity), isTrue);
+      await reloaded.applyProducts({vipProduct});
+      expect(reloaded.equipArrow(royal), isTrue);
+      for (final arrow in skins) {
+        expect(reloaded.equipArrow(arrow), isTrue);
+      }
+      for (final wheel in WheelSkin.values) {
+        expect(reloaded.equipWheel(wheel), isTrue);
+      }
+      expect(reloaded.gems, 0);
+      reloaded.arenaTheme = ArenaTheme.ember;
+      reloaded.arenaEffect = ArenaEffect.aurora;
+      await reloaded.save();
+      final vipReloaded = await profile();
+      expect(vipReloaded.activeArenaTheme, ArenaTheme.ember);
+      expect(vipReloaded.activeArenaEffect, ArenaEffect.aurora);
+      expect(vipReloaded.equippedWheel, WheelSkin.royalOrbit);
+      await reloaded.applyProducts({});
+      expect(reloaded.equipped, 'cyber');
+      expect(reloaded.equippedWheel, WheelSkin.classic);
+      expect(reloaded.activeArenaTheme, ArenaTheme.deepSpace);
+      expect(reloaded.activeArenaEffect, ArenaEffect.stars);
+      expect(reloaded.equipWheel(WheelSkin.royalOrbit), isFalse);
+      expect(reloaded.equipWheel(WheelSkin.solar), isFalse);
+      await reloaded.save();
+    },
+  );
 
   testWidgets('main gem ad rewards only completed ads and caps daily claims', (
     tester,
@@ -747,6 +975,421 @@ void main() {
     expect(reloaded.gemClaimsLeft(DateTime.now()), 0);
   });
 
+  testWidgets('stage 250 victory offers an optional sequel survey', (
+    tester,
+  ) async {
+    final p = Profile(testEdition: true)
+      ..lastCampaign = 250
+      ..unlocked = 250;
+    await tester.pumpWidget(OrbitApp(profile: p));
+    await tester.tap(find.text('CONTINUE STAGE 250'));
+    await tester.pump();
+    final game = tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((paint) => paint.painter)
+        .whereType<OrbitPainter>()
+        .single
+        .game;
+    game.phase = Phase.won;
+    game.updateHud();
+    await tester.pump();
+    expect(find.text('You cleared all 250 stages.'), findsOneWidget);
+    await tester.tap(find.text('GIVE FEEDBACK'));
+    await tester.pump(const Duration(milliseconds: 400));
+    final submit = find.widgetWithText(FilledButton, 'SHARE FEEDBACK');
+    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    await tester.tap(find.text('Maybe'));
+    await tester.pump();
+    expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
+    await tester.enterText(find.byType(TextField), 'More shield patterns');
+    await tester.tap(find.text('CLOSE'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('You cleared all 250 stages.'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('VIP Preview grants session perks only in Ads Test', (
+    tester,
+  ) async {
+    final p = Profile();
+    await tester.pumpWidget(OrbitApp(profile: p));
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pump(const Duration(milliseconds: 400));
+    final toggle = find.widgetWithText(SwitchListTile, 'VIP Preview');
+    expect(toggle, orbitAdsTestApk ? findsOneWidget : findsNothing);
+    if (orbitAdsTestApk) {
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(p.vipPreview, isTrue);
+      expect(p.ownsArenaEffect(ArenaEffect.aurora), isTrue);
+      expect(p.vip, isFalse);
+      expect(p.equipWheel(WheelSkin.royalOrbit), isTrue);
+      expect(p.gems, 0);
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(p.fullAccess, isFalse);
+      expect(p.ownsArenaEffect(ArenaEffect.aurora), isFalse);
+      expect(p.equippedWheel, WheelSkin.classic);
+      await p.save();
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('arena fills compact, tall and landscape phone screens', (
+    tester,
+  ) async {
+    final profile = Profile();
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(OrbitApp(profile: profile));
+    await tester.tap(find.text('PLAY STAGE 1'));
+    await tester.pump();
+    final backdrop = find.byKey(const ValueKey('arena-backdrop'));
+    final playfield = find.byWidgetPredicate(
+      (widget) => widget is CustomPaint && widget.painter is OrbitPainter,
+    );
+    final density = tester.view.devicePixelRatio;
+    tester.view.padding = FakeViewPadding(
+      top: 32 * density,
+      bottom: 24 * density,
+    );
+    addTearDown(tester.view.resetPadding);
+    for (final size in [
+      const Size(320, 568),
+      const Size(360, 800),
+      const Size(430, 932),
+      const Size(640, 360),
+      const Size(800, 1024),
+    ]) {
+      await tester.binding.setSurfaceSize(size);
+      await tester.pump();
+      expect(tester.getSize(backdrop), size);
+      final board = tester.getRect(playfield);
+      expect(board.width / board.height, closeTo(420 / 760, .001));
+      final settings = tester.getRect(find.byTooltip('Settings'));
+      expect(settings.top, greaterThanOrEqualTo(32));
+      expect(settings.size, const Size.square(48));
+      expect(tester.takeException(), isNull);
+    }
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Arena background'), findsOneWidget);
+    await tester.tap(find.text('CLOSE'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('ARMORY'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('ARROW ARMORY'), findsOneWidget);
+    await tester.tap(find.text('CLOSE'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('STAGE 001'), findsOneWidget);
+    await tester.tap(find.text('STAGE 001'));
+    await tester.pump();
+    expect(find.text('CAMPAIGN MAP'), findsOneWidget);
+    expect(find.text('PAUSED'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('premium cosmetics charge once for free players and persist', () async {
+    final p = await profile();
+    final arrow = skins.firstWhere((skin) => skin.id == 'astral');
+    const wheel = WheelSkin.astralForge;
+    expect(p.equipArrow(arrow), isFalse);
+    expect(p.equipWheel(wheel), isFalse);
+    p.gems = arrow.price + wheel.price;
+    expect(p.equipArrow(arrow), isTrue);
+    expect(p.equipWheel(wheel), isTrue);
+    expect(p.gems, 0);
+    await p.save();
+    final reloaded = await profile();
+    expect(reloaded.equipped, arrow.id);
+    expect(reloaded.equippedWheel, wheel);
+    expect(reloaded.equipArrow(arrow), isTrue);
+    expect(reloaded.equipWheel(wheel), isTrue);
+    expect(reloaded.gems, 0);
+    await reloaded.save();
+  });
+
+  test('every Hunt puzzle can be cleared with perfect shots', () async {
+    final p = Profile()
+      ..sound = false
+      ..haptics = false;
+    final arrow = skins.firstWhere((skin) => skin.id == 'bullseye');
+    expect(p.ownsArrow(arrow), isFalse);
+    Duration at(int frame) => Duration(microseconds: frame * 12500);
+    for (var puzzle = 1; puzzle <= huntPuzzles.length; puzzle++) {
+      var game = OrbitGame(p)
+        ..startHunt(puzzle)
+        ..tick(Duration.zero);
+      var frame = 0;
+      while (game.phase == Phase.playing) {
+        OrbitGame? hit;
+        final limit = frame + 3200;
+        while (frame < limit && hit == null) {
+          if (game.cooldown <= 0 && game.freeze <= 0) {
+            final trial = OrbitGame(p)
+              ..startHunt(puzzle)
+              ..angle = game.angle
+              ..clock = game.clock
+              ..time = game.time
+              ..shieldAngle = game.shieldAngle
+              ..reverseTravel = game.reverseTravel
+              ..remaining = game.remaining
+              ..cooldown = 0
+              ..huntHits.addAll(game.huntHits)
+              ..tick(at(frame))
+              ..shoot();
+            var end = frame;
+            while (trial.bolt != null) {
+              trial.tick(at(++end));
+            }
+            if (trial.huntHits.length > game.huntHits.length) {
+              hit = trial;
+              frame = end;
+            } else {
+              trial.dispose();
+            }
+          }
+          if (hit == null) game.tick(at(++frame));
+        }
+        expect(
+          hit,
+          isNotNull,
+          reason: 'Hunt $puzzle, targets hit ${game.huntHits.length}',
+        );
+        game.dispose();
+        game = hit!;
+      }
+      expect(game.rating, 2);
+      game.dispose();
+    }
+    expect(p.gems, 15 * huntPuzzles.length);
+    expect(p.clearHunt(1, 1), 0);
+    expect(p.huntMedals[1], 2);
+    expect(p.equipArrow(arrow), isTrue);
+    await p.save();
+    final restored = await profile();
+    expect(restored.huntMedals.length, 50);
+    expect(restored.equipped, 'bullseye');
+  });
+
+  testWidgets(
+    'Hunt opens from the campaign and VIP shows its own badge and menu',
+    (tester) async {
+      final p = Profile()..gems = 42;
+      await p.applyProducts({vipProduct});
+      await tester.pumpWidget(OrbitApp(profile: p));
+      expect(find.text('∞ VIP'), findsOneWidget);
+      await tester.tap(find.text('HUNT'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('TARGET HUNT'), findsOneWidget);
+      for (var page = 1; page <= 4; page++) {
+        await tester.tap(find.byTooltip('Next Hunts'));
+        await tester.pump();
+      }
+      expect(find.text('Puzzles 41–50'), findsOneWidget);
+      expect(find.text('HUNT 50'), findsOneWidget);
+      for (var page = 4; page > 0; page--) {
+        await tester.tap(find.byTooltip('Previous Hunts'));
+        await tester.pump();
+      }
+      await tester.tap(find.text('HUNT 1'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('HUNT 1'), findsOneWidget);
+      expect(find.text('CAMPAIGN'), findsOneWidget);
+      await tester.tap(find.text('VIP'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('VIP PASS'), findsOneWidget);
+      expect(find.text('RESTORE VIP'), findsOneWidget);
+      expect(p.gems, 42);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  for (final (vip, viaMap) in [(false, false), (false, true), (true, false)]) {
+    testWidgets(
+      'Hunt runs its ad break between puzzles for VIP=$vip, map=$viaMap',
+      (tester) async {
+        final p = Profile()..vip = vip;
+        var requests = 0;
+        final retryFirst = !vip && !viaMap;
+        final ad = Completer<bool>();
+        await tester.pumpWidget(
+          OrbitApp(
+            profile: p,
+            commerce: CommerceHooks(
+              campaignAd: () {
+                requests++;
+                if (retryFirst && requests == 1) return Future.value(true);
+                if (ad.isCompleted) return Future.value(false);
+                return ad.future;
+              },
+            ),
+          ),
+        );
+        await tester.tap(find.text('HUNT'));
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('HUNT 1'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(requests, 0);
+        final game = tester
+            .widgetList<CustomPaint>(find.byType(CustomPaint))
+            .map((widget) => widget.painter)
+            .whereType<OrbitPainter>()
+            .single
+            .game;
+        if (retryFirst) {
+          game.huntRetries = 3;
+          game.phase = Phase.lost;
+          game.updateHud();
+          await tester.pump();
+          await tester.tap(find.text('REPLAY HUNT · AD BREAK'));
+          await tester.pump();
+          expect(requests, 1);
+          expect(game.phase, Phase.playing);
+        }
+        p.clearHunt(1, 1);
+        game.phase = Phase.won;
+        game.updateHud();
+        await tester.pump();
+        if (viaMap) {
+          await tester.tap(find.text('BACK TO MAP'));
+          await tester.pump();
+          await tester.tap(find.text('HUNT'));
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.tap(find.text('HUNT 2'));
+        } else {
+          await tester.tap(
+            find.text(vip ? 'NEXT HUNT' : 'NEXT HUNT · AD BREAK'),
+          );
+        }
+        await tester.pump();
+        expect(
+          requests,
+          vip
+              ? 0
+              : retryFirst
+              ? 2
+              : 1,
+        );
+        if (!vip) {
+          expect(game.huntNumber, 1);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          ad.complete(true);
+          await tester.pump();
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pump();
+        }
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(game.huntNumber, 2);
+        expect(game.active, isTrue);
+        expect(game.angle, greaterThan(0));
+        final previousRequests = requests;
+        p.clearHunt(2, 1);
+        game.phase = Phase.won;
+        game.updateHud();
+        await tester.pump();
+        await tester.tap(find.text(vip ? 'NEXT HUNT' : 'NEXT HUNT · AD BREAK'));
+        await tester.pump();
+        expect(requests, previousRequests + (vip ? 0 : 1));
+        expect(game.huntNumber, 3);
+        expect(game.active, isTrue);
+        await tester.pumpWidget(const SizedBox());
+        await p.save();
+      },
+    );
+  }
+
+  for (final vip in [false, true]) {
+    testWidgets('Hunt retry ads run on retries 4 and 8, VIP=$vip', (
+      tester,
+    ) async {
+      final p = Profile()..vip = vip;
+      var adRequests = 0;
+      await tester.pumpWidget(
+        OrbitApp(
+          profile: p,
+          commerce: CommerceHooks(campaignAd: () async => ++adRequests != 1),
+        ),
+      );
+      await tester.tap(find.text('HUNT'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('HUNT 1'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final game = tester
+          .widgetList<CustomPaint>(find.byType(CustomPaint))
+          .map((widget) => widget.painter)
+          .whereType<OrbitPainter>()
+          .single
+          .game;
+      for (var retry = 1; retry <= 8; retry++) {
+        game.phase = Phase.lost;
+        game.updateHud();
+        await tester.pump();
+        await tester.tap(
+          find.text(
+            !vip && retry % 4 == 0 ? 'REPLAY HUNT · AD BREAK' : 'REPLAY HUNT',
+          ),
+        );
+        await tester.pump();
+        expect(game.huntRetries, retry);
+        expect(game.phase, Phase.playing);
+        expect(game.active, isTrue);
+        expect(adRequests, vip ? 0 : retry ~/ 4);
+      }
+      game.startHunt(2);
+      expect(game.huntRetries, 0);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('every effect changes the rendered gameplay background', (
+    tester,
+  ) async {
+    final p = Profile()
+      ..vip = true
+      ..arenaEffect = ArenaEffect.still;
+    await tester.pumpWidget(OrbitApp(profile: p));
+    await tester.tap(find.text('PLAY STAGE 1'));
+    await tester.pump();
+    final backdrop = tester.renderObject<RenderRepaintBoundary>(
+      find.byKey(const ValueKey('arena-backdrop')),
+    );
+    Future<List<int>> pixels() async {
+      final image = await backdrop.toImage(pixelRatio: .2);
+      try {
+        return (await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        ))!.buffer.asUint8List();
+      } finally {
+        image.dispose();
+      }
+    }
+
+    final rendered = <int>{};
+    for (final effect in ArenaEffect.values) {
+      p.arenaEffect = effect;
+      await p.save();
+      await tester.pump();
+      final frame = await tester.runAsync(pixels);
+      expect(frame, isNotNull);
+      expect(
+        rendered.add(Object.hashAll(frame!)),
+        isTrue,
+        reason: effect.label,
+      );
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('responsive UI, spacebar, pause, armory, stage grid and store', (
     tester,
   ) async {
@@ -755,13 +1398,18 @@ void main() {
     await tester.pumpWidget(OrbitApp(profile: p));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
+    expect(find.text('PLAY STAGE 1'), findsOneWidget);
+    expect(find.text('ARMORY'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pump(const Duration(milliseconds: 10));
+    expect(find.text('ARMORY'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
     await tester.pump();
-    expect(find.text('ORBIT PAUSED'), findsOneWidget);
-    await tester.tap(find.text('RESUME'));
+    expect(find.text('PAUSED'), findsOneWidget);
+    expect(find.text('ARMORY'), findsNothing);
+    await tester.tap(find.text('BACK TO MAP'));
     await tester.pump();
+    expect(find.text('CAMPAIGN MAP'), findsOneWidget);
     await tester.tap(find.text('ARMORY'));
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('ARROW ARMORY'), findsOneWidget);
@@ -787,9 +1435,40 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('CLOSE'));
     await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.text('STAGE 001'));
+    await tester.tap(find.byTooltip('Settings'));
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('250 ORBITS · 5 WORLDS'), findsOneWidget);
+    expect(find.text('Appearance'), findsNothing);
+    await tester.ensureVisible(find.text('Violet Nebula'));
+    await tester.tap(find.text('Violet Nebula'));
+    await tester.pump();
+    expect(p.activeArenaTheme, ArenaTheme.deepSpace);
+    expect(find.text('Unlock Violet Nebula · 1200 gems'), findsOneWidget);
+    await p.applyProducts({vipProduct});
+    await tester.pump();
+    await tester.tap(find.text('Violet Nebula'));
+    await tester.pump();
+    expect(p.activeArenaTheme, ArenaTheme.nebula);
+    await tester.ensureVisible(find.text('Orbit Rings'));
+    await tester.tap(find.text('Orbit Rings'));
+    await tester.pump();
+    expect(p.activeArenaEffect, ArenaEffect.rings);
+    await tester.tap(find.text('CLOSE'));
+    await tester.pump(const Duration(milliseconds: 400));
+    final backup = Profile()
+      ..unlocked = 2
+      ..stars[1] = 3;
+    p.syncCampaignWithPlayGames = () =>
+        p.restoreCampaign(backup.exportCampaign());
+    await tester.tap(find.text('STAGES'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('CAMPAIGN STAGES'), findsOneWidget);
+    await tester.tap(find.text('RESTORE PROGRESS'));
+    await tester.pump();
+    expect(
+      find.text('Campaign synced with Google Play Games.'),
+      findsOneWidget,
+    );
+    expect(p.unlocked, 2);
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('CLOSE'));
     await tester.pump(const Duration(milliseconds: 400));

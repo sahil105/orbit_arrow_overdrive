@@ -5,7 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
 
-/** Created on the first gameplay sound, never during Android launch. */
+/** Loads effects when Flutter prepares or requests audio. */
 class OrbitAudio(activity: Activity) {
     private val pool = SoundPool.Builder().setMaxStreams(3).setAudioAttributes(
         AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)

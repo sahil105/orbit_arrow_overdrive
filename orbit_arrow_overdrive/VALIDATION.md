@@ -1,5 +1,30 @@
 # Verification and remaining release work
 
+## Android production release gate
+
+**HOLD.** Do not promote a build to Google Play production until all three
+checks below pass on the signed Play-distributed release candidate. Record the
+version code and the result for each check before approving the rollout.
+
+- [ ] **VIP payments.** Confirm that the one-time, non-consumable
+  `orbit_all_access_vip` product is active and priced for the intended markets.
+  Verify the purchase token against Google Play before granting VIP and
+  acknowledge delivery. On a license tester account, verify purchase, decline,
+  pending payment, acknowledgement, restore after clearing app data, and
+  entitlement removal after a refund with revocation.
+- [ ] **Ads.** Add a release ad configuration with the app's production
+  interstitial and rewarded unit IDs. Keep sample units in test builds. Configure
+  UMP consent and the privacy options entry point, and check `canRequestAds()`
+  before requesting ads. Verify every placement using test devices, including
+  earned rewards, no-fill and VIP bypass. Confirm AdMob app readiness and that
+  the Play Store privacy policy and Data safety declaration match the release.
+- [ ] **Saved Games.** Enable Saved Games, link the release package and Play App
+  Signing SHA-1 to the Android OAuth credential, and enable the closed track in
+  Play Games Services. Validate a save, app-data clear and restore with a
+  separate tester account. For public access, publish the external OAuth app and
+  Play Games Services configuration, then verify the same round trip on the
+  release candidate with an account outside the Play Games tester list.
+
 Verified using Flutter 3.50.0 stable / Dart 3.14.0 on Linux, 17 November 2026.
 
 - `flutter analyze`: no issues, with Flutter recommended lints enabled.

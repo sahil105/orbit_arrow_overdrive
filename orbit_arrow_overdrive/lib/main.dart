@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui show Shader;
 // Retain compatibility with Flutter versions before Material's package split.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -45,6 +46,7 @@ Offset radial(double angle, double radius) =>
 const orbitTestEdition = bool.fromEnvironment('ORBIT_TEST_EDITION');
 const orbitClosedTestAds = bool.fromEnvironment('ORBIT_CLOSED_TEST_ADS');
 const orbitAdsTestApk = bool.fromEnvironment('ORBIT_ADS_TEST_APK');
+const orbitFeedbackEmail = String.fromEnvironment('ORBIT_FEEDBACK_EMAIL');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -79,7 +81,6 @@ Future<void> main() async {
   final startup = Future.wait<void>([
     loaded,
     cloudStartup.timeout(const Duration(seconds: 2), onTimeout: () {}),
-    Future<void>.delayed(const Duration(milliseconds: 850)),
   ]);
   final useAndroidQaAds =
       (kDebugMode || orbitClosedTestAds || orbitAdsTestApk) && standardAndroid;
@@ -87,6 +88,7 @@ Future<void> main() async {
     OrbitApp(
       profile: profile,
       startup: startup,
+      soundReady: loaded,
       commerce: CommerceHooks(
         purchase: billing?.purchase ?? CommerceHooks.unavailablePurchase,
         restore: billing?.restore ?? CommerceHooks.unavailableRestore,
@@ -112,10 +114,15 @@ class CampaignCloudSync {
   static const _channel = MethodChannel('orbit_arrow/cloud_save');
   final Profile profile;
   String? _lastSynced;
-  bool _syncing = false;
+  Future<bool>? _inFlight;
 
   Future<void> start() {
-    profile.syncCampaignWithPlayGames = () => _sync(force: true, signIn: true);
+    profile.syncCampaignWithPlayGames = () async {
+      while (_inFlight != null) {
+        if (await _inFlight!) return true;
+      }
+      return _sync(force: true, signIn: true);
+    };
     profile.addListener(_onProgressChanged);
     AppLifecycleListener(onResume: () => unawaited(_sync(force: true)));
     Timer.periodic(const Duration(minutes: 1), (_) {
@@ -129,10 +136,12 @@ class CampaignCloudSync {
   void _onProgressChanged() => unawaited(_sync());
 
   Future<bool> _sync({bool force = false, bool signIn = false}) async {
-    if (_syncing) return false;
+    if (_inFlight != null) return false;
     final snapshot = profile.exportCampaign();
     if (!force && snapshot == _lastSynced) return true;
-    _syncing = true;
+    final completion = Completer<bool>();
+    _inFlight = completion.future;
+    var synced = false;
     var followUp = false;
     try {
       final cloud = await _channel.invokeMethod<String>(
@@ -144,6 +153,7 @@ class CampaignCloudSync {
       if (await profile.restoreCampaign(cloud)) {
         _lastSynced = profile.exportCampaign();
         followUp = beforeMerge != snapshot || _lastSynced != cloud;
+        synced = true;
         return true;
       }
     } on PlatformException catch (error) {
@@ -151,7 +161,8 @@ class CampaignCloudSync {
     } on FormatException {
       debugPrint('Play Games returned invalid campaign progress.');
     } finally {
-      _syncing = false;
+      _inFlight = null;
+      completion.complete(synced);
       if (followUp) unawaited(_sync(force: true));
     }
     return false;
@@ -160,6 +171,9 @@ class CampaignCloudSync {
 
 Future<bool> showInterstitial() async {
   final result = Completer<bool>();
+  final loadTimeout = Timer(const Duration(seconds: 6), () {
+    if (!result.isCompleted) result.complete(false);
+  });
 
   void fail(Object error) {
     if (result.isCompleted) return;
@@ -168,36 +182,44 @@ Future<bool> showInterstitial() async {
   }
 
   try {
-    await MobileAds.instance.initialize();
-    await InterstitialAd.load(
-      adUnitId: 'ca-app-pub-3940256099942544/1033173712',
-      request: const AdRequest(),
-      adLoadCallback: InterstitialAdLoadCallback(
-        onAdLoaded: (ad) async {
-          ad.fullScreenContentCallback = FullScreenContentCallback(
-            onAdDismissedFullScreenContent: (ad) {
+    await MobileAds.instance.initialize().timeout(const Duration(seconds: 6));
+    if (result.isCompleted) return false;
+    unawaited(
+      InterstitialAd.load(
+        adUnitId: 'ca-app-pub-3940256099942544/1033173712',
+        request: const AdRequest(),
+        adLoadCallback: InterstitialAdLoadCallback(
+          onAdLoaded: (ad) async {
+            if (result.isCompleted) {
               unawaited(ad.dispose());
-              if (!result.isCompleted) result.complete(true);
-            },
-            onAdFailedToShowFullScreenContent: (ad, error) {
+              return;
+            }
+            loadTimeout.cancel();
+            ad.fullScreenContentCallback = FullScreenContentCallback(
+              onAdDismissedFullScreenContent: (ad) {
+                unawaited(ad.dispose());
+                if (!result.isCompleted) result.complete(true);
+              },
+              onAdFailedToShowFullScreenContent: (ad, error) {
+                unawaited(ad.dispose());
+                fail(error);
+              },
+            );
+            try {
+              await ad.show();
+            } catch (error) {
               unawaited(ad.dispose());
               fail(error);
-            },
-          );
-          try {
-            await ad.show();
-          } catch (error) {
-            unawaited(ad.dispose());
-            fail(error);
-          }
-        },
-        onAdFailedToLoad: fail,
-      ),
+            }
+          },
+          onAdFailedToLoad: fail,
+        ),
+      ).catchError(fail),
     );
   } catch (error) {
     fail(error);
   }
-  return result.future;
+  return result.future.whenComplete(loadTimeout.cancel);
 }
 
 const androidRewardedTestUnit = 'ca-app-pub-3940256099942544/5224354917';
@@ -291,7 +313,17 @@ const vipProduct = 'orbit_all_access_vip';
 class Profile extends ChangeNotifier {
   Profile({this.testEdition = false});
   final bool testEdition;
-  bool get fullAccess => vip || testEdition;
+  bool _vipPreview = false;
+  bool get vipPreview => orbitAdsTestApk && _vipPreview;
+  bool get fullAccess => vip || testEdition || vipPreview;
+  void setVipPreview(bool enabled) {
+    if (!orbitAdsTestApk) return;
+    _vipPreview = enabled;
+    if (!ownsArrow(skin)) equipped = 'cyber';
+    if (!ownsWheel(equippedWheel)) equippedWheel = WheelSkin.classic;
+    notifyListeners();
+  }
+
   int enteredThrough = 1;
   int lastCampaign = 1;
   Future<bool> Function()? syncCampaignWithPlayGames;
@@ -319,11 +351,62 @@ class Profile extends ChangeNotifier {
     return true;
   }
 
+  final Map<int, int> huntMedals = {};
+  int? _huntClearBeforeAd;
   bool ownsArrow(Skin skin) =>
-      testEdition ||
+      fullAccess ||
       owned.contains(skin.id) ||
-      (vip && (skin.id == 'royal' || skin.id == 'omega'));
-  bool ownsWheel(WheelSkin wheel) => testEdition || ownedWheels.contains(wheel);
+      (skin.id == 'bullseye' &&
+          huntMedals.values.where((medal) => medal == 2).length >= 10);
+
+  int clearHunt(int puzzle, int medal) {
+    final previous = huntMedals[puzzle] ?? 0;
+    huntMedals[puzzle] = math.max(previous, medal);
+    final reward = previous == 0 ? 15 : 0;
+    if (!fullAccess) _huntClearBeforeAd = puzzle;
+    gems += reward;
+    unawaited(save());
+    return reward;
+  }
+
+  bool ownsWheel(WheelSkin wheel) =>
+      fullAccess || (!wheel.vipOnly && ownedWheels.contains(wheel));
+  ArenaTheme arenaTheme = ArenaTheme.deepSpace;
+  ArenaEffect arenaEffect = ArenaEffect.stars;
+  final Set<ArenaTheme> ownedArenaThemes = {};
+  final Set<ArenaEffect> ownedArenaEffects = {};
+  bool ownsArenaTheme(ArenaTheme theme) =>
+      fullAccess || theme.gemPrice == 0 || ownedArenaThemes.contains(theme);
+  bool ownsArenaEffect(ArenaEffect effect) =>
+      fullAccess || effect.gemPrice == 0 || ownedArenaEffects.contains(effect);
+  ArenaTheme get activeArenaTheme =>
+      ownsArenaTheme(arenaTheme) ? arenaTheme : ArenaTheme.deepSpace;
+  ArenaEffect get activeArenaEffect =>
+      ownsArenaEffect(arenaEffect) ? arenaEffect : ArenaEffect.stars;
+
+  bool selectArenaTheme(ArenaTheme theme, {bool buy = false}) {
+    if (!ownsArenaTheme(theme)) {
+      final price = theme.gemPrice;
+      if (!buy || price == null || gems < price) return false;
+      gems -= price;
+      ownedArenaThemes.add(theme);
+    }
+    arenaTheme = theme;
+    unawaited(save());
+    return true;
+  }
+
+  bool selectArenaEffect(ArenaEffect effect, {bool buy = false}) {
+    if (!ownsArenaEffect(effect)) {
+      final price = effect.gemPrice;
+      if (!buy || price == null || gems < price) return false;
+      gems -= price;
+      ownedArenaEffects.add(effect);
+    }
+    arenaEffect = effect;
+    unawaited(save());
+    return true;
+  }
 
   bool equipArrow(Skin skin) {
     if (!ownsArrow(skin)) {
@@ -380,6 +463,7 @@ class Profile extends ChangeNotifier {
   int _gemClaims = 0;
 
   bool equipWheel(WheelSkin wheel) {
+    if (wheel.vipOnly && !fullAccess) return false;
     if (!ownsWheel(wheel)) {
       if (gems < wheel.price) return false;
       gems -= wheel.price;
@@ -534,6 +618,34 @@ class Profile extends ChangeNotifier {
       bestWave = integer('bestWave', 0, 1000000000);
       bestScore = integer('bestScore', 0, 1000000000);
       vip = d['vip'] == true;
+      final huntClearBeforeAd = integer(
+        'huntClearBeforeAd',
+        0,
+        huntPuzzles.length,
+      );
+      _huntClearBeforeAd = huntClearBeforeAd == 0 ? null : huntClearBeforeAd;
+      if (d['huntMedals'] case final Map medals) {
+        for (var puzzle = 1; puzzle <= huntPuzzles.length; puzzle++) {
+          final medal = medals['$puzzle'];
+          if (medal is int && (medal == 1 || medal == 2)) {
+            huntMedals[puzzle] = medal;
+          }
+        }
+      }
+      for (final theme in ArenaTheme.values) {
+        if (theme.name == d['arenaTheme']) arenaTheme = theme;
+        if (d['arenaThemes'] case final List saved
+            when saved.contains(theme.name)) {
+          ownedArenaThemes.add(theme);
+        }
+      }
+      for (final effect in ArenaEffect.values) {
+        if (effect.name == d['arenaEffect']) arenaEffect = effect;
+        if (d['arenaEffects'] case final List saved
+            when saved.contains(effect.name)) {
+          ownedArenaEffects.add(effect);
+        }
+      }
       final savedWheels = d['ownedWheels'];
       if (savedWheels is List) {
         ownedWheels.addAll(
@@ -611,6 +723,14 @@ class Profile extends ChangeNotifier {
       'bestWave': bestWave,
       'bestScore': bestScore,
       'vip': vip,
+      'huntMedals': huntMedals.map(
+        (puzzle, medal) => MapEntry('$puzzle', medal),
+      ),
+      'arenaTheme': arenaTheme.name,
+      'arenaEffect': arenaEffect.name,
+      'arenaThemes': ownedArenaThemes.map((theme) => theme.name).toList(),
+      'arenaEffects': ownedArenaEffects.map((effect) => effect.name).toList(),
+      'huntClearBeforeAd': _huntClearBeforeAd,
       'pack1': pack1,
       'pack2': pack2,
       'haptics': haptics,
@@ -637,6 +757,7 @@ class Profile extends ChangeNotifier {
   Future<void> applyProducts(Set<String> products) {
     vip = products.contains(vipProduct);
     if (!ownsArrow(skin)) equipped = 'cyber';
+    if (!ownsWheel(equippedWheel)) equippedWheel = WheelSkin.classic;
     return save();
   }
 }
@@ -648,13 +769,66 @@ enum WheelSkin {
   eclipse('Violet Eclipse', 480, Color(0xFFD69DFF), 3),
   prism('Prism Reactor', 850, Color(0xFFFF79BD), 5),
   aurora('Aurora Crown', 1100, Color(0xFF85FFAD), 12),
-  singularity('Singularity', 1500, Color(0xFFB393FF), 16);
+  singularity('Singularity', 1500, Color(0xFFB393FF), 16),
+  glacialHalo('Glacial Halo', 3600, Color(0xFF8CDDEB), 4),
+  duskEngine('Dusk Engine', 5600, Color(0xFFE9A17B), 14),
+  astralForge('Astral Forge', 8400, Color(0xFFDDC2FF), 20),
+  royalOrbit('Royal Orbit', 0, gold, 10);
+
+  bool get vipOnly => this == royalOrbit;
 
   const WheelSkin(this.label, this.price, this.tint, this.segments);
   final String label;
   final int price;
   final Color tint;
   final int segments;
+}
+
+enum ArenaTheme {
+  deepSpace('Deep Space', Color(0xFF14203B), ink, gemPrice: 0),
+  nebula('Violet Nebula', Color(0xFF543077), Color(0xFF170E29), gemPrice: 1200),
+  emerald(
+    'Emerald Drift',
+    Color(0xFF145849),
+    Color(0xFF061F1B),
+    gemPrice: 2400,
+  ),
+  ember('Solar Ember', Color(0xFF6D3430), Color(0xFF240E16), gemPrice: 3600),
+  tide('Midnight Tide', Color(0xFF255171), Color(0xFF071622), gemPrice: 0),
+  plum('Dusky Plum', Color(0xFF533749), Color(0xFF1B101C)),
+  slate('Moonlit Slate', Color(0xFF394B60), Color(0xFF121923), gemPrice: 0),
+  amber('Amber Dusk', Color(0xFF624833), Color(0xFF20170F)),
+  arctic('Arctic Night', Color(0xFF316372), Color(0xFF0B202B)),
+  cherry('Black Cherry', Color(0xFF602F49), Color(0xFF1D0D1C)),
+  obsidian('Obsidian Moss', Color(0xFF48563D), Color(0xFF10190F));
+
+  const ArenaTheme(this.label, this.glow, this.base, {this.gemPrice});
+  final String label;
+  final Color glow, base;
+  final int? gemPrice;
+
+  RadialGradient get gradient => RadialGradient(
+    colors: [glow, base],
+    radius: .8,
+    center: const Alignment(0, -.3),
+  );
+}
+
+enum ArenaEffect {
+  stars('Soft Stars', gemPrice: 0),
+  drift('Slow Drift', gemPrice: 0),
+  aurora('Aurora Veil'),
+  rings('Orbit Rings'),
+  still('Still', gemPrice: 0),
+  comets('Comet Trails', gemPrice: 1600),
+  lattice('Orbit Grid', gemPrice: 2800),
+  dust('Golden Dust', gemPrice: 4200),
+  sweep('Signal Sweep'),
+  horizon('Halo Horizon');
+
+  const ArenaEffect(this.label, {this.gemPrice});
+  final String label;
+  final int? gemPrice;
 }
 
 class Skin {
@@ -682,12 +856,333 @@ const skins = [
   Skin('frost', 'Frost Lance', Color(0xFF91DDFF), 750, 7, '750 gems'),
   Skin('plasma', 'Plasma Trident', Color(0xFFFF7EB6), 1100, 8, '1100 gems'),
   Skin('nova', 'Nova Crescent', Color(0xFFFFA75D), 1500, 9, '1500 gems'),
+  Skin('ion', 'Ion Harpoon', Color(0xFF95E3ED), 3200, 12, '3200 gems'),
+  Skin('cinder', 'Cinder Fang', Color(0xFFFFA78D), 5200, 13, '5200 gems'),
+  Skin('astral', 'Astral Scepter', Color(0xFFE1CAFF), 8000, 14, '8000 gems'),
+  Skin(
+    'bullseye',
+    'Bullseye',
+    Color(0xFFFFD37F),
+    0,
+    11,
+    '10 Hunt Gold Stars or VIP',
+  ),
   Skin('royal', 'Royal Comet', Color(0xFFFFE888), 0, 10, 'VIP exclusive'),
 ];
 
 enum Motion { constant, pulse, reverse, staccato }
 
 enum Phase { playing, won, lost }
+
+class HuntPuzzle {
+  const HuntPuzzle(
+    this.speed,
+    this.motion,
+    this.targets, {
+    this.shots = 4,
+    this.shields = 0,
+    this.ordered = false,
+  });
+  final double speed;
+  final Motion motion;
+  final List<double> targets;
+  final int shots, shields;
+  final bool ordered;
+}
+
+const huntPuzzles = [
+  HuntPuzzle(1.35, Motion.constant, [.15, 2.25, 4.35]),
+  HuntPuzzle(1.62, Motion.constant, [.35, 2.75, 5.15]),
+  HuntPuzzle(1.55, Motion.pulse, [.8, 2.9, 4.8]),
+  HuntPuzzle(1.65, Motion.reverse, [.4, 2.3, 4.9]),
+  HuntPuzzle(1.66, Motion.constant, [.8, 2.6, 5.15], shields: 1),
+  HuntPuzzle(1.55, Motion.constant, [3.8, .45, 2.25], ordered: true),
+  HuntPuzzle(1.76, Motion.staccato, [4.3, 2.5, .6], ordered: true, shots: 5),
+  HuntPuzzle(
+    1.74,
+    Motion.pulse,
+    [1.1, 4.5, 2.8],
+    ordered: true,
+    shields: 1,
+    shots: 5,
+  ),
+  HuntPuzzle(1.9, Motion.reverse, [.3, 2.7, 5.2], shields: 2, shots: 5),
+  HuntPuzzle(
+    2.05,
+    Motion.reverse,
+    [4.85, 1.2, 3.1],
+    ordered: true,
+    shields: 2,
+    shots: 5,
+  ),
+  HuntPuzzle(1.82, Motion.pulse, [.2, 1.75, 3.3, 4.92], shots: 5),
+  HuntPuzzle(
+    1.93,
+    Motion.constant,
+    [4.6, .7, 2.15, 3.75],
+    shots: 5,
+    ordered: true,
+  ),
+  HuntPuzzle(1.8, Motion.staccato, [.6, 2.2, 3.85, 5.35], shots: 6, shields: 1),
+  HuntPuzzle(
+    1.95,
+    Motion.reverse,
+    [1.2, 4.3, 2.7, 5.9],
+    shots: 6,
+    ordered: true,
+  ),
+  HuntPuzzle(2.0, Motion.pulse, [.4, 2.05, 3.7, 5.25], shots: 5, shields: 2),
+  HuntPuzzle(
+    2.05,
+    Motion.staccato,
+    [2.65, 5.75, 1.1, 4.2],
+    shots: 6,
+    shields: 1,
+    ordered: true,
+  ),
+  HuntPuzzle(2.16, Motion.reverse, [.3, 1.8, 3.35, 4.9], shots: 5, shields: 2),
+  HuntPuzzle(
+    2.1,
+    Motion.pulse,
+    [4.8, 1.6, .1, 3.2],
+    shots: 6,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.22,
+    Motion.staccato,
+    [.5, 2.05, 3.55, 5.2],
+    shots: 6,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.3,
+    Motion.reverse,
+    [2.2, 5.4, .65, 3.85],
+    shots: 6,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(2.1, Motion.constant, [.18, 1.38, 2.69, 3.94, 5.24], shots: 6),
+  HuntPuzzle(
+    2.05,
+    Motion.pulse,
+    [3.4, .2, 4.65, 1.51, 5.76],
+    shots: 7,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.2,
+    Motion.staccato,
+    [.52, 1.9, 3.15, 4.32, 5.8],
+    shots: 6,
+    shields: 1,
+  ),
+  HuntPuzzle(
+    2.13,
+    Motion.reverse,
+    [4.3, .58, 2.01, 5.63, 3.18],
+    shots: 7,
+    shields: 1,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.28,
+    Motion.constant,
+    [.33, 1.58, 2.75, 4.09, 5.41],
+    shots: 7,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.25,
+    Motion.pulse,
+    [5.35, 2.83, .39, 4.17, 1.53],
+    shots: 7,
+    shields: 1,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.31,
+    Motion.reverse,
+    [.78, 2.01, 3.04, 4.48, 5.71],
+    shots: 7,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.19,
+    Motion.staccato,
+    [2.12, 5.88, .92, 4.74, 3.36],
+    shots: 7,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.45,
+    Motion.constant,
+    [.12, 1.23, 2.49, 3.83, 5.04],
+    shots: 6,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.32,
+    Motion.reverse,
+    [5.13, 2.56, .11, 3.73, 1.32],
+    shots: 7,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.28,
+    Motion.pulse,
+    [.83, 2.19, 3.57, 4.78, 5.95],
+    shots: 6,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.48,
+    Motion.constant,
+    [3.29, .59, 4.61, 1.92, 5.86],
+    shots: 7,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.32,
+    Motion.staccato,
+    [.27, 1.52, 2.98, 4.15, 5.48],
+    shots: 7,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.39,
+    Motion.reverse,
+    [1.07, 4.84, 2.32, 6.04, 3.62],
+    shots: 7,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.49,
+    Motion.pulse,
+    [.3, 1.66, 2.94, 4.21, 5.46],
+    shots: 7,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.38,
+    Motion.staccato,
+    [4.55, 1.92, 5.79, .67, 3.2],
+    shots: 7,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.5,
+    Motion.reverse,
+    [.52, 1.77, 3.07, 4.25, 5.62],
+    shots: 7,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.57,
+    Motion.constant,
+    [2.83, 5.36, 1.62, 4.02, .35],
+    shots: 7,
+    shields: 3,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.52,
+    Motion.pulse,
+    [.06, 1.34, 2.63, 3.89, 5.19],
+    shots: 7,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.54,
+    Motion.reverse,
+    [3.45, .85, 5.93, 2.1, 4.68],
+    shots: 7,
+    shields: 3,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.38,
+    Motion.staccato,
+    [.17, 1.17, 2.29, 3.36, 4.47, 5.5],
+    shots: 8,
+    shields: 2,
+  ),
+  HuntPuzzle(
+    2.56,
+    Motion.constant,
+    [4.83, 1.72, 5.95, 2.84, .68, 3.91],
+    shots: 8,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.49,
+    Motion.pulse,
+    [.49, 1.54, 2.54, 3.58, 4.62, 5.74],
+    shots: 8,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.61,
+    Motion.reverse,
+    [3.19, .09, 4.25, 1.14, 5.3, 2.14],
+    shots: 8,
+    shields: 2,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.58,
+    Motion.staccato,
+    [.84, 1.94, 2.98, 4.04, 5.14, 6.17],
+    shots: 8,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.67,
+    Motion.constant,
+    [5.63, 2.47, .43, 3.57, 1.44, 4.55],
+    shots: 8,
+    shields: 3,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.61,
+    Motion.pulse,
+    [.16, 1.22, 2.26, 3.31, 4.35, 5.4],
+    shots: 7,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.7,
+    Motion.reverse,
+    [1.51, 4.67, 2.55, 5.71, 3.58, .46],
+    shots: 8,
+    shields: 3,
+    ordered: true,
+  ),
+  HuntPuzzle(
+    2.65,
+    Motion.staccato,
+    [.72, 1.82, 2.84, 3.95, 4.97, 6.01],
+    shots: 7,
+    shields: 3,
+  ),
+  HuntPuzzle(
+    2.75,
+    Motion.reverse,
+    [5.28, 2.15, 4.22, 1.14, 3.19, .09],
+    shots: 7,
+    shields: 3,
+    ordered: true,
+  ),
+];
 
 class Stage {
   final int number, world, pins, arrows, shields;
@@ -718,6 +1213,21 @@ class Stage {
       drift = endless ? value >= 25 : value >= 151,
       overclock = value >= 5,
       boss = value % 5 == 0;
+
+  Stage.hunt(int puzzle, HuntPuzzle layout)
+    : number = puzzle,
+      world = math.min(4, (puzzle - 1) ~/ 2),
+      pins = 0,
+      arrows = layout.shots,
+      shields = layout.shields,
+      speed = layout.speed,
+      motion = layout.motion,
+      counter = layout.shields > 0,
+      breath = false,
+      phantom = false,
+      drift = false,
+      overclock = false,
+      boss = false;
 }
 
 class Pin {
@@ -762,6 +1272,8 @@ class OrbitGame extends ChangeNotifier {
   final Profile profile;
   final math.Random random = math.Random();
   final ValueNotifier<int> hud = ValueNotifier(0);
+  final ValueNotifier<int> feverMeter = ValueNotifier(0);
+  final ValueNotifier<int> backdropFrame = ValueNotifier(0);
   OrbitGame(this.profile) {
     level = _resumeStage;
     _setup(Stage(level));
@@ -770,12 +1282,7 @@ class OrbitGame extends ChangeNotifier {
 
   bool _startedPlaying = false;
 
-  int get _resumeStage {
-    final saved = profile.lastCampaign;
-    return profile.canSelectStage(saved) && profile.stagePrice(saved) == 0
-        ? saved
-        : math.min(profile.unlocked, profile.enteredThrough);
-  }
+  int get _resumeStage => profile.unlocked;
 
   void _refreshResumeStage() {
     if (_startedPlaying) return;
@@ -788,7 +1295,7 @@ class OrbitGame extends ChangeNotifier {
   int campaignRetries = 0;
 
   bool isCampaignRetry(int stage) =>
-      !endless && level == stage && phase == Phase.lost;
+      !endless && hunt == null && level == stage && phase == Phase.lost;
 
   bool retryAdDue(int stage) =>
       !profile.fullAccess &&
@@ -797,19 +1304,34 @@ class OrbitGame extends ChangeNotifier {
 
   late Stage stage;
   int level = 1, wave = 1, hearts = 3, score = 0, remaining = 6;
-  int get arrowsToHit => stage.arrows - embeds;
+  int get arrowsToHit =>
+      hunt == null ? stage.arrows - embeds : remaining + (bolt == null ? 0 : 1);
+  HuntPuzzle? hunt;
+  int huntNumber = 1;
+  int huntRetries = 0;
+  final Set<int> huntHits = {};
+
+  bool isHuntRetry(int puzzle) =>
+      hunt != null && huntNumber == puzzle && phase == Phase.lost;
+
+  bool huntRetryAdDue(int puzzle) =>
+      !profile.fullAccess && isHuntRetry(puzzle) && (huntRetries + 1) % 4 == 0;
   int embeds = 0, nearMisses = 0, rating = 0, reward = 0;
   bool endless = false, paused = false, backgrounded = false, continued = false;
   Phase phase = Phase.playing;
   double lastImpact = -1;
   double angle = 0, shieldAngle = 0, time = 0, clock = 0;
+  double reverseTravel = 0;
+  double get reverseWarningTravel => tau - stage.speed * .42;
   double charge = 0, fever = 0, freeze = 0, shake = 0;
   double lastShot = -10, cooldown = 0, nextWave = 0, elapsedStage = 0;
   double _accumulator = 0;
-  int _meterBucket = -1;
   Duration? _last;
   Bolt? bolt;
   String failure = '';
+  double lastCrash = -1;
+  (Offset, Offset)? hitPin;
+  double? hitShieldStart;
   final List<Pin> pins = [];
   final List<RimGem> rimGems = [];
   final List<Spark> sparks = [];
@@ -821,6 +1343,30 @@ class OrbitGame extends ChangeNotifier {
   double get phantomAlpha => stage.phantom && time % 2.8 > 1.85 ? .12 : 1;
   double get feverFraction => fever > 0 ? fever / 3.2 : charge;
   double get shieldRadius => radius + 29;
+  static const _launchY = 625.0, _boltSpeed = 1180.0;
+  bool get showFirstShotHint =>
+      active &&
+      !endless &&
+      hunt == null &&
+      level == 1 &&
+      (profile.stars[1] ?? 0) == 0 &&
+      phase == Phase.playing &&
+      embeds == 0 &&
+      bolt == null;
+  bool get firstShotReady {
+    final flightTime = (_launchY - center.dy - radius) / _boltSpeed;
+    final endAngle = angle + stage.speed * flightTime;
+    return cooldown <= 0 &&
+        pins.every(
+          (pin) =>
+              angleGap(
+                endAngle + pin.angle,
+                math.pi / 2 + stage.speed * flightTime / 2,
+              ).abs() >
+              .16 + stage.speed * flightTime / 2,
+        );
+  }
+
   bool get active => !paused && !backgrounded;
   void updateHud() {
     hud.value++;
@@ -835,6 +1381,7 @@ class OrbitGame extends ChangeNotifier {
     }
     campaignRetries = isCampaignRetry(n) ? campaignRetries + 1 : 0;
     endless = false;
+    hunt = null;
     level = n;
     score = 0;
     _setup(Stage(n));
@@ -844,6 +1391,7 @@ class OrbitGame extends ChangeNotifier {
   void startEndless() {
     _startedPlaying = true;
     endless = true;
+    hunt = null;
     wave = 1;
     hearts = 3;
     score = 0;
@@ -853,16 +1401,33 @@ class OrbitGame extends ChangeNotifier {
     unawaited(profile.save());
   }
 
+  void startHunt(int puzzle) {
+    _startedPlaying = true;
+    endless = false;
+    huntRetries = isHuntRetry(puzzle) ? huntRetries + 1 : 0;
+    huntNumber = puzzle;
+    final layout = huntPuzzles[puzzle - 1];
+    hunt = layout;
+    huntHits.clear();
+    score = 0;
+    _setup(Stage.hunt(puzzle, layout));
+    rimGems.clear();
+  }
+
   void _setup(Stage blueprint, {bool carryFever = false}) {
     stage = blueprint;
     phase = Phase.playing;
     angle = 0;
+    reverseTravel = 0;
     shieldAngle = 0;
     time = 0;
     elapsedStage = 0;
     remaining = stage.arrows;
     embeds = 0;
     lastImpact = -1;
+    lastCrash = -1;
+    hitPin = null;
+    hitShieldStart = null;
     nearMisses = 0;
     rating = 0;
     reward = 0;
@@ -909,16 +1474,23 @@ class OrbitGame extends ChangeNotifier {
     );
     _accumulator += delta;
     const step = 1 / 240;
+    if (_accumulator < step) return;
+    final needsPaint =
+        phase == Phase.playing ||
+        sparks.isNotEmpty ||
+        labels.isNotEmpty ||
+        shake > 0;
     while (_accumulator >= step) {
       _accumulator -= step;
       _step(step);
     }
-    final bucket = (feverFraction * 50).floor();
-    if (bucket != _meterBucket) {
-      _meterBucket = bucket;
-      updateHud();
+    feverMeter.value = (feverFraction * 50).floor();
+    if (needsPaint) {
+      if (profile.activeArenaEffect != ArenaEffect.still) {
+        backdropFrame.value = (clock * 30).floor();
+      }
+      notifyListeners();
     }
-    notifyListeners();
   }
 
   void _step(double dt) {
@@ -968,20 +1540,24 @@ class OrbitGame extends ChangeNotifier {
         speed *= 1.05 + .55 * math.sin(time * 2.4);
         break;
       case Motion.reverse:
-        speed *= (time ~/ 2.5).isEven ? 1 : -1;
         break;
       case Motion.staccato:
         speed *= time % 1.8 < 1.25 ? .28 : 2.15;
         break;
     }
-    angle = wrap(angle + speed * simDt);
+    if (stage.motion == Motion.reverse) {
+      reverseTravel = (reverseTravel + speed * simDt) % (2 * tau);
+      angle = wrap(tau - (tau - reverseTravel).abs());
+    } else {
+      angle = wrap(angle + speed * simDt);
+    }
     shieldAngle = stage.counter
         ? wrap(shieldAngle - (speed.abs() * .72 + .35) * simDt)
         : angle;
     final shot = bolt;
     if (shot == null) return;
     final before = Offset(shot.x, shot.y);
-    shot.y -= 1180 * simDt;
+    shot.y -= _boltSpeed * simDt;
     final tip = Offset(shot.x, shot.y), tail = Offset(shot.x, shot.y + 38);
     // The same radial segments, arc spans and radii are used by the painter.
     for (var i = 0; i < pins.length; i++) {
@@ -989,7 +1565,8 @@ class OrbitGame extends ChangeNotifier {
       final p = center + radial(a, radius - 2);
       final q = center + radial(a, radius + 64);
       if (segmentDistance(tip, tail, p, q) < 6.5) {
-        _crash('Clipped an embedded pin', pinIndex: i);
+        hitPin = (p, q);
+        _crash('Hit an embedded arrow', pinIndex: i);
         return;
       }
     }
@@ -1003,7 +1580,7 @@ class OrbitGame extends ChangeNotifier {
         start,
         stage.boss ? .48 : .36,
       )) {
-        _crash('Deflected by a laser shield');
+        _crash('Laser shield blocked the shot', shieldStart: start);
         return;
       }
     }
@@ -1041,7 +1618,7 @@ class OrbitGame extends ChangeNotifier {
       return;
     }
     _startedPlaying = true;
-    if (fever <= 0) {
+    if (hunt == null && fever <= 0) {
       charge = (charge + (clock - lastShot < .95 ? .26 : .1)).clamp(0.0, 1.0);
       if (charge >= 1) {
         fever = 3.2;
@@ -1051,7 +1628,7 @@ class OrbitGame extends ChangeNotifier {
     }
     lastShot = clock;
     remaining--;
-    bolt = Bolt(210, 625);
+    bolt = Bolt(210, _launchY);
     cooldown = .12;
     _haptic();
     playSound('launch');
@@ -1060,6 +1637,20 @@ class OrbitGame extends ChangeNotifier {
 
   void _embed(Offset point) {
     final hitAngle = math.atan2(point.dy - center.dy, point.dx - center.dx);
+    if (hunt case final layout?) {
+      final index = layout.targets.indexWhere(
+        (target) => angleGap(target + angle, hitAngle).abs() <= .16,
+      );
+      final hit =
+          index >= 0 &&
+          !huntHits.contains(index) &&
+          (!layout.ordered || index == huntHits.length);
+      if (hit) huntHits.add(index);
+      _burst(point, hit ? gold : Colors.white54, hit ? 14 : 5);
+      playSound(hit ? 'hit' : 'miss');
+      _finishHuntShot(hit ? '' : 'Missed the gold target');
+      return;
+    }
     var nearest = math.pi;
     for (final pin in pins) {
       nearest = math.min(nearest, angleGap(angle + pin.angle, hitAngle).abs());
@@ -1088,7 +1679,10 @@ class OrbitGame extends ChangeNotifier {
     updateHud();
   }
 
-  void _crash(String reason, {int? pinIndex}) {
+  void _crash(String reason, {int? pinIndex, double? shieldStart}) {
+    lastCrash = clock;
+    if (pinIndex == null) hitPin = null;
+    hitShieldStart = shieldStart;
     final position = bolt == null ? center : Offset(bolt!.x, bolt!.y);
     bolt = null;
     shake = 13;
@@ -1097,7 +1691,10 @@ class OrbitGame extends ChangeNotifier {
     failure = reason;
     _haptic(heavy: true);
     playSound('miss');
-    if (endless) {
+    if (hunt != null) {
+      _finishHuntShot(reason);
+      return;
+    } else if (endless) {
       hearts--;
       if (hearts > 0) {
         remaining++;
@@ -1112,6 +1709,25 @@ class OrbitGame extends ChangeNotifier {
     }
     profile.bestScore = math.max(profile.bestScore, score);
     unawaited(profile.save());
+    updateHud();
+  }
+
+  void _finishHuntShot(String reason) {
+    final layout = hunt!;
+    bolt = null;
+    lastImpact = clock;
+    if (huntHits.length == layout.targets.length) {
+      phase = Phase.won;
+      rating = layout.shots - remaining == layout.targets.length ? 2 : 1;
+      reward = profile.clearHunt(huntNumber, rating);
+      playSound('win');
+    } else if (remaining == 0) {
+      phase = Phase.lost;
+      failure =
+          'Out of arrows · ${huntHits.length} of ${layout.targets.length} targets hit';
+    } else if (reason.isNotEmpty) {
+      _label(const Offset(210, 470), reason, Colors.white70);
+    }
     updateHud();
   }
 
@@ -1163,25 +1779,13 @@ class OrbitGame extends ChangeNotifier {
     if (profile.sound &&
         !kIsWeb &&
         defaultTargetPlatform == TargetPlatform.android) {
-      unawaited(_playAndroidSound(cue));
+      unawaited(_androidSound('play', cue));
     }
   }
 
   void stopSound() {
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      unawaited(_playAndroidSound(null));
-    }
-  }
-
-  Future<void> _playAndroidSound(String? cue) async {
-    try {
-      await const MethodChannel(
-        'orbit_arrow/sound',
-      ).invokeMethod<void>(cue == null ? 'stop' : 'play', cue);
-    } on MissingPluginException {
-      // Sound is an optional Android integration.
-    } on PlatformException {
-      // Keep the game playable if device audio is unavailable.
+      unawaited(_androidSound('stop'));
     }
   }
 
@@ -1233,6 +1837,8 @@ class OrbitGame extends ChangeNotifier {
   void dispose() {
     profile.removeListener(_refreshResumeStage);
     hud.dispose();
+    feverMeter.dispose();
+    backdropFrame.dispose();
     super.dispose();
   }
 }
@@ -1292,54 +1898,142 @@ bool hitsArc(
   return false;
 }
 
+Future<void> _androidSound(String action, [String? cue]) async {
+  try {
+    await const MethodChannel(
+      'orbit_arrow/sound',
+    ).invokeMethod<void>(action, cue);
+  } on MissingPluginException {
+    // Sound is an optional Android integration.
+  } on PlatformException {
+    // Keep the game playable if device audio is unavailable.
+  }
+}
+
 class OrbitApp extends StatelessWidget {
   final Profile profile;
   final Future<void>? startup;
+  final Future<void>? soundReady;
   final CommerceHooks commerce;
   const OrbitApp({
     super.key,
     required this.profile,
     this.startup,
+    this.soundReady,
     this.commerce = const CommerceHooks(),
   });
+  static final _dark = ThemeData(
+    brightness: Brightness.dark,
+    scaffoldBackgroundColor: ink,
+    colorScheme: const ColorScheme.dark(
+      primary: cyan,
+      secondary: gold,
+      surface: Color(0xFF111B30),
+    ),
+    useMaterial3: true,
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+        textStyle: const TextStyle(
+          fontWeight: FontWeight.w800,
+          letterSpacing: .8,
+        ),
+      ),
+    ),
+  );
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: profile.testEdition ? 'Orbit Arrow Test' : 'Orbit Arrow: Overdrive',
     debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      brightness: Brightness.dark,
-      scaffoldBackgroundColor: ink,
-      colorScheme: const ColorScheme.dark(
-        primary: cyan,
-        secondary: gold,
-        surface: Color(0xFF111B30),
-      ),
-      useMaterial3: true,
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-          textStyle: const TextStyle(
-            fontWeight: FontWeight.w800,
-            letterSpacing: .8,
+    theme: _dark,
+    home: startup == null
+        ? GameScreen(profile: profile, commerce: commerce)
+        : OrbitSplash(
+            profile: profile,
+            startup: startup!,
+            soundReady: soundReady,
+            child: GameScreen(profile: profile, commerce: commerce),
           ),
-        ),
-      ),
-    ),
-    home: FutureBuilder<void>(
-      future: startup,
-      builder: (context, snapshot) =>
-          snapshot.connectionState == ConnectionState.waiting
-          ? const OrbitSplash()
-          : GameScreen(profile: profile, commerce: commerce),
-    ),
   );
 }
 
-class OrbitSplash extends StatelessWidget {
-  const OrbitSplash({super.key});
+class OrbitSplash extends StatefulWidget {
+  const OrbitSplash({
+    super.key,
+    required this.profile,
+    required this.startup,
+    required this.child,
+    this.soundReady,
+  });
+  final Profile profile;
+  final Future<void> startup;
+  final Future<void>? soundReady;
+  final Widget child;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  State<OrbitSplash> createState() => _OrbitSplashState();
+}
+
+class _OrbitSplashState extends State<OrbitSplash>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _flight;
+  bool _soundReady = false;
+  bool _impactPlayed = false;
+  bool get _android =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  @override
+  void initState() {
+    super.initState();
+    _flight =
+        AnimationController(
+            vsync: this,
+            duration: const Duration(milliseconds: 1080),
+          )
+          ..addListener(_onFlight)
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed) setState(() {});
+          });
+    _flight.forward();
+    if (_android) {
+      if (widget.soundReady case final ready?) {
+        unawaited(ready.then((_) => _prepareSound()));
+      } else {
+        _prepareSound();
+      }
+    }
+  }
+
+  void _prepareSound() {
+    if (!mounted || !widget.profile.sound || _impactPlayed) return;
+    _soundReady = true;
+    unawaited(_androidSound('preload'));
+  }
+
+  void _onFlight() {
+    if (_impactPlayed || _flight.value < _OrbitMark.impactTime) return;
+    _impactPlayed = true;
+    if (_soundReady && widget.profile.sound) {
+      unawaited(_androidSound('play', 'hit'));
+    }
+  }
+
+  @override
+  void dispose() {
+    _flight.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<void>(
+    future: widget.startup,
+    builder: (context, snapshot) =>
+        _flight.isCompleted && snapshot.connectionState == ConnectionState.done
+        ? widget.child
+        : splash(),
+  );
+
+  Widget splash() => Scaffold(
     body: DecoratedBox(
       decoration: const BoxDecoration(
         gradient: RadialGradient(radius: .85, colors: [Color(0xFF172743), ink]),
@@ -1351,9 +2045,12 @@ class OrbitSplash extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const CustomPaint(
-                  size: Size.square(128),
-                  painter: _OrbitMark(),
+                AnimatedBuilder(
+                  animation: _flight,
+                  builder: (context, _) => CustomPaint(
+                    size: const Size.square(188),
+                    painter: _OrbitMark(progress: _flight.value),
+                  ),
                 ),
                 const SizedBox(height: 24),
                 Text(
@@ -1393,12 +2090,20 @@ class OrbitSplash extends StatelessWidget {
 }
 
 class _OrbitMark extends CustomPainter {
-  const _OrbitMark();
+  const _OrbitMark({this.progress});
+  static const impactTime = .60;
+  final double? progress;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.save();
+    canvas.clipRect(Offset.zero & size);
     canvas.scale(size.width / 128, size.height / 128);
+    if (progress case final flight?) {
+      _paintLaunch(canvas, flight);
+      canvas.restore();
+      return;
+    }
     const center = Offset(64, 64);
     final ring = Paint()
       ..style = PaintingStyle.stroke
@@ -1427,8 +2132,99 @@ class _OrbitMark extends CustomPainter {
     canvas.restore();
   }
 
+  void _paintLaunch(Canvas canvas, double progress) {
+    const center = Offset(64, 46);
+    const radius = 38.0;
+    const contact = Offset(64, 84);
+    final travel = Curves.easeIn.transform(
+      (progress / impactTime).clamp(0.0, 1.0),
+    );
+    final tip = Offset(64, 140 - 56 * travel);
+    final impact = ((progress - impactTime) / (1 - impactTime)).clamp(0.0, 1.0);
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 2
+      ..color = const Color(0xFF345778);
+    canvas.drawCircle(center, 45, paint);
+    paint
+      ..strokeWidth = 3
+      ..color = progress >= impactTime ? Color.lerp(gold, cyan, impact)! : cyan;
+    canvas.drawCircle(center, radius, paint);
+    canvas.drawCircle(center + radial(progress * 2 - .8, 45), 3, paint);
+
+    paint.color = cyan.withValues(alpha: .35);
+    canvas.drawLine(
+      tip + const Offset(0, 26),
+      tip + const Offset(0, 44),
+      paint,
+    );
+    paint.color = cyan;
+    canvas.drawLine(tip + const Offset(0, 4), tip + const Offset(0, 28), paint);
+    paint.style = PaintingStyle.fill;
+    canvas.drawPath(
+      Path()
+        ..moveTo(tip.dx, tip.dy)
+        ..relativeLineTo(7, 12)
+        ..relativeLineTo(-7, -3)
+        ..relativeLineTo(-7, 3)
+        ..close(),
+      paint,
+    );
+    if (progress >= impactTime) {
+      paint
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = gold.withValues(alpha: 1 - impact);
+      canvas.drawCircle(contact, 4 + impact * 23, paint);
+      for (var i = 0; i < 6; i++) {
+        final direction = i * tau / 6;
+        canvas.drawLine(
+          contact + radial(direction, 7 + impact * 25),
+          contact + radial(direction, 11 + impact * 32),
+          paint,
+        );
+      }
+    }
+  }
+
   @override
-  bool shouldRepaint(covariant _OrbitMark oldDelegate) => false;
+  bool shouldRepaint(covariant _OrbitMark oldDelegate) =>
+      oldDelegate.progress != progress;
+}
+
+Offset _campaignPoint(int index) {
+  final column = index < 5 ? index : 9 - index;
+  return Offset(
+    38 + column * 71.0,
+    (index < 5 ? 45.0 : 130.0) + (column.isEven ? 5 : -5),
+  );
+}
+
+class _CampaignRoute extends CustomPainter {
+  const _CampaignRoute(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final route = Path()..moveTo(_campaignPoint(0).dx, _campaignPoint(0).dy);
+    for (var index = 1; index < 10; index++) {
+      final point = _campaignPoint(index);
+      route.lineTo(point.dx, point.dy);
+    }
+    canvas.drawPath(
+      route,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = 3
+        ..color = color.withValues(alpha: .35),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _CampaignRoute oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 class GameScreen extends StatefulWidget {
@@ -1442,30 +2238,51 @@ class GameScreen extends StatefulWidget {
 class _GameScreenState extends State<GameScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final OrbitGame game;
+  late final OrbitPainter _arenaPainter;
+  late final _LiveArenaBackdrop _backdropPainter;
   late final Ticker ticker;
   final FocusNode keyboard = FocusNode(debugLabel: 'Orbit controls');
   bool modal = false, manualPause = false, busy = false;
+  bool awaitingStart = true;
+  bool _resumeCurrentCampaign = false;
+  int? mapPage;
   Key? _gemRewardAnimation;
   Profile get profile => widget.profile;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    game = OrbitGame(profile);
+    game = OrbitGame(profile)..paused = true;
+    _arenaPainter = OrbitPainter(game);
+    _backdropPainter = _LiveArenaBackdrop(game);
     ticker = createTicker(game.tick)..start();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    game.backgrounded = state != AppLifecycleState.resumed;
-    game.resetClock();
-    if (game.backgrounded) {
+    final backgrounded = state != AppLifecycleState.resumed;
+    if (backgrounded && !game.backgrounded) {
       unawaited(profile.save());
-      // Require explicit resume after focus loss; no surprise deaths on return.
-      manualPause = true;
-      game.paused = true;
+      // Full-screen ads can temporarily take Android focus.
+      if (!busy && !awaitingStart && game.phase == Phase.playing) {
+        manualPause = true;
+      }
     }
+    game.backgrounded = backgrounded;
+    _syncPlayback();
     if (mounted) setState(() {});
+  }
+
+  void _syncPlayback() {
+    game.paused = awaitingStart || manualPause || modal || busy;
+    game.resetClock();
+  }
+
+  void _setAdBusy(bool value) {
+    setState(() {
+      busy = value;
+      _syncPlayback();
+    });
   }
 
   @override
@@ -1473,6 +2290,7 @@ class _GameScreenState extends State<GameScreen>
     WidgetsBinding.instance.removeObserver(this);
     ticker.dispose();
     keyboard.dispose();
+    _arenaPainter.dispose();
     game.dispose();
     super.dispose();
   }
@@ -1483,13 +2301,49 @@ class _GameScreenState extends State<GameScreen>
   }
 
   void togglePause() {
-    if (modal) return;
+    if (modal || awaitingStart || busy) return;
     setState(() {
       manualPause = !manualPause;
-      game.paused = manualPause;
+      _syncPlayback();
     });
-    game.resetClock();
     keyboard.requestFocus();
+  }
+
+  void startPlaying() {
+    if (modal || busy) return;
+    setState(() {
+      awaitingStart = false;
+      _resumeCurrentCampaign = false;
+      manualPause = false;
+      _syncPlayback();
+    });
+    keyboard.requestFocus();
+  }
+
+  void backToMap() {
+    if (modal || busy) return;
+    setState(() {
+      _resumeCurrentCampaign =
+          !game.endless && game.hunt == null && game.phase == Phase.playing;
+      if (!_resumeCurrentCampaign) {
+        game.endless = false;
+        game.hunt = null;
+        game.level = game._resumeStage;
+        game._setup(Stage(game.level));
+      }
+      mapPage = null;
+      awaitingStart = true;
+      manualPause = false;
+      _syncPlayback();
+    });
+  }
+
+  void playCampaignSelection(int stage) {
+    if (_resumeCurrentCampaign && stage == game.level) {
+      startPlaying();
+    } else {
+      unawaited(openStage(stage));
+    }
   }
 
   Future<void> sheet(
@@ -1498,7 +2352,7 @@ class _GameScreenState extends State<GameScreen>
   ) async {
     if (modal || busy) return;
     modal = true;
-    game.paused = true;
+    _syncPlayback();
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -1526,10 +2380,182 @@ class _GameScreenState extends State<GameScreen>
     );
     if (!mounted) return;
     modal = false;
-    game.paused = manualPause;
-    game.resetClock();
+    _syncPlayback();
     setState(() {});
     keyboard.requestFocus();
+  }
+
+  Future<void> settings() {
+    ArenaTheme? preview;
+    ArenaEffect? previewEffect;
+    return sheet(
+      'SETTINGS',
+      (context, update) => SingleChildScrollView(
+        child: ListenableBuilder(
+          listenable: profile,
+          builder: (context, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (orbitAdsTestApk)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('VIP Preview'),
+                  subtitle: const Text('Try VIP perks in this test session.'),
+                  value: profile.vipPreview,
+                  onChanged: profile.setVipPreview,
+                ),
+              if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Sound'),
+                  value: profile.sound,
+                  onChanged: (enabled) {
+                    profile.sound = enabled;
+                    if (enabled) {
+                      game.playSound('hit');
+                    } else {
+                      game.stopSound();
+                    }
+                    unawaited(profile.save());
+                  },
+                ),
+              if (!kIsWeb &&
+                  (defaultTargetPlatform == TargetPlatform.android ||
+                      defaultTargetPlatform == TargetPlatform.iOS))
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Vibration'),
+                  value: profile.haptics,
+                  onChanged: (enabled) {
+                    profile.haptics = enabled;
+                    game._haptic(heavy: true);
+                    unawaited(profile.save());
+                  },
+                ),
+              const SizedBox(height: 16),
+              Text(
+                'Arena background',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                height: 100,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: TweenAnimationBuilder<double>(
+                    key: ValueKey((
+                      preview ?? profile.activeArenaTheme,
+                      previewEffect ?? profile.activeArenaEffect,
+                    )),
+                    tween: Tween(begin: 0, end: 4),
+                    duration: const Duration(seconds: 4),
+                    builder: (context, clock, child) => CustomPaint(
+                      painter: _ArenaBackdrop(
+                        preview ?? profile.activeArenaTheme,
+                        previewEffect ?? profile.activeArenaEffect,
+                        clock: clock,
+                      ),
+                      child: child,
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        CustomPaint(
+                          size: const Size.square(72),
+                          painter: WheelPreview(profile.equippedWheel),
+                        ),
+                        const SizedBox(width: 10),
+                        CustomPaint(
+                          size: const Size(36, 48),
+                          painter: SkinPreview(profile.skin),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (final theme in ArenaTheme.values)
+                    ChoiceChip(
+                      avatar: profile.ownsArenaTheme(theme)
+                          ? CircleAvatar(backgroundColor: theme.glow)
+                          : const Icon(Icons.lock_outline, size: 15),
+                      label: Text(theme.label),
+                      selected: (preview ?? profile.activeArenaTheme) == theme,
+                      onSelected: (_) {
+                        update(() => preview = theme);
+                        profile.selectArenaTheme(theme);
+                      },
+                    ),
+                ],
+              ),
+              if (preview case final theme? when !profile.ownsArenaTheme(theme))
+                arenaUnlock(
+                  theme.label,
+                  theme.gemPrice,
+                  () => profile.selectArenaTheme(theme, buy: true),
+                ),
+              const SizedBox(height: 16),
+              Text(
+                'Background effect',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (final effect in ArenaEffect.values)
+                    ChoiceChip(
+                      avatar: profile.ownsArenaEffect(effect)
+                          ? null
+                          : const Icon(Icons.lock_outline, size: 15),
+                      label: Text(effect.label),
+                      selected:
+                          (previewEffect ?? profile.activeArenaEffect) ==
+                          effect,
+                      onSelected: (_) {
+                        update(() => previewEffect = effect);
+                        profile.selectArenaEffect(effect);
+                      },
+                    ),
+                ],
+              ),
+              if (previewEffect case final effect?
+                  when !profile.ownsArenaEffect(effect))
+                arenaUnlock(
+                  effect.label,
+                  effect.gemPrice,
+                  () => profile.selectArenaEffect(effect, buy: true),
+                ),
+              if (!profile.testEdition) restoreVipButton(context, update),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget arenaUnlock(String name, int? price, bool Function() buy) {
+    if (price == null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Text(
+          '$name · VIP exclusive',
+          style: const TextStyle(color: gold),
+        ),
+      );
+    }
+    return OutlinedButton(
+      onPressed: profile.gems < price ? null : () => buy(),
+      child: Text('Unlock $name · $price gems'),
+    );
   }
 
   Future<void> armory() => sheet(
@@ -1542,7 +2568,7 @@ class _GameScreenState extends State<GameScreen>
           listenable: profile,
           builder: (context, _) => Column(
             children: [
-              Text('${profile.gems} 💎', style: const TextStyle(color: gold)),
+              gemBalance(),
               if (canOfferGemAd)
                 gemAdButton(
                   () => claimRewardedGems(
@@ -1566,7 +2592,9 @@ class _GameScreenState extends State<GameScreen>
                           _armoryItem(
                             name: skin.name,
                             hint: profile.ownsArrow(skin)
-                                ? 'Owned'
+                                ? (profile.vip || profile.vipPreview
+                                      ? 'Included with VIP'
+                                      : 'Owned')
                                 : skin.unlock,
                             color: skin.color,
                             preview: CustomPaint(
@@ -1581,7 +2609,7 @@ class _GameScreenState extends State<GameScreen>
                                 ? '${skin.price} 💎'
                                 : skin.id == 'royal'
                                 ? 'VIP ONLY'
-                                : 'BOSS LOCKED',
+                                : 'LOCKED',
                             action:
                                 profile.equipped == skin.id ||
                                     (!profile.ownsArrow(skin) &&
@@ -1600,7 +2628,11 @@ class _GameScreenState extends State<GameScreen>
                           _armoryItem(
                             name: wheel.label,
                             hint: profile.ownsWheel(wheel)
-                                ? 'Owned'
+                                ? (profile.vip || profile.vipPreview
+                                      ? 'Included with VIP'
+                                      : 'Owned')
+                                : wheel.vipOnly
+                                ? 'VIP exclusive'
                                 : '${wheel.price} gems',
                             color: wheel.tint,
                             preview: CustomPaint(
@@ -1611,11 +2643,14 @@ class _GameScreenState extends State<GameScreen>
                                 ? 'EQUIPPED'
                                 : profile.ownsWheel(wheel)
                                 ? 'EQUIP'
+                                : wheel.vipOnly
+                                ? 'VIP ONLY'
                                 : '${wheel.price} 💎',
                             action:
                                 profile.equippedWheel == wheel ||
                                     (!profile.ownsWheel(wheel) &&
-                                        profile.gems < wheel.price)
+                                        (wheel.vipOnly ||
+                                            profile.gems < wheel.price))
                                 ? null
                                 : () {
                                     profile.equipWheel(wheel);
@@ -1697,38 +2732,43 @@ class _GameScreenState extends State<GameScreen>
     );
   }
 
-  Widget gemBalance() => Stack(
-    clipBehavior: Clip.none,
-    children: [
-      Text(
-        '${profile.gems} 💎',
-        style: const TextStyle(color: gold, fontWeight: FontWeight.w800),
-      ),
-      if (_gemRewardAnimation != null && !manualPause)
-        Positioned(
-          top: 14,
-          right: 0,
-          child: IgnorePointer(
-            child: TweenAnimationBuilder<double>(
-              key: _gemRewardAnimation,
-              onEnd: () => setState(() => _gemRewardAnimation = null),
-              tween: Tween(begin: 0.0, end: 1.0),
-              duration: const Duration(milliseconds: 1000),
-              builder: (context, progress, child) => Transform.translate(
-                offset: Offset(0, 12 * (1 - progress)),
-                child: Opacity(
-                  opacity: (1 - progress).clamp(0.0, 1.0),
-                  child: child,
+  Widget gemBalance() => Builder(
+    builder: (context) => Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Text(
+          profile.vip || profile.vipPreview ? '∞ VIP' : '${profile.gems} 💎',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.secondary,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        if (_gemRewardAnimation != null && !manualPause)
+          Positioned(
+            top: 14,
+            right: 0,
+            child: IgnorePointer(
+              child: TweenAnimationBuilder<double>(
+                key: _gemRewardAnimation,
+                onEnd: () => setState(() => _gemRewardAnimation = null),
+                tween: Tween(begin: 0.0, end: 1.0),
+                duration: const Duration(milliseconds: 1000),
+                builder: (context, progress, child) => Transform.translate(
+                  offset: Offset(0, 12 * (1 - progress)),
+                  child: Opacity(
+                    opacity: (1 - progress).clamp(0.0, 1.0),
+                    child: child,
+                  ),
                 ),
-              ),
-              child: const Text(
-                '+$rewardedGemAmount',
-                style: TextStyle(color: gold, fontWeight: FontWeight.bold),
+                child: const Text(
+                  '+$rewardedGemAmount',
+                  style: TextStyle(color: gold, fontWeight: FontWeight.bold),
+                ),
               ),
             ),
           ),
-        ),
-    ],
+      ],
+    ),
   );
 
   Future<void> claimRewardedGems({VoidCallback? refresh}) async {
@@ -1739,7 +2779,7 @@ class _GameScreenState extends State<GameScreen>
         profile.gemClaimsLeft(DateTime.now()) <= 0) {
       return;
     }
-    setState(() => busy = true);
+    _setAdBusy(true);
     refresh?.call();
     try {
       if (await showAd()) {
@@ -1754,7 +2794,7 @@ class _GameScreenState extends State<GameScreen>
       if (mounted) message('Ad unavailable. Try again shortly.');
     } finally {
       if (mounted) {
-        setState(() => busy = false);
+        _setAdBusy(false);
         refresh?.call();
       }
     }
@@ -1776,7 +2816,7 @@ class _GameScreenState extends State<GameScreen>
             ),
             const SizedBox(height: 12),
             const Text(
-              'Ad-free play · free stage entry · Royal Comet and Omega Sovereign included. Clear stages in order and spend gems on other cosmetics.',
+              'Ad-free play, free stage entry, all Armory arrows and wheels, and customizable arena colors and effects. Includes Royal Comet and Royal Orbit.',
             ),
             const SizedBox(height: 12),
             FilledButton(
@@ -1808,6 +2848,8 @@ class _GameScreenState extends State<GameScreen>
                 builder: (_, snapshot) => Text(
                   profile.testEdition
                       ? 'TEST ACCESS ACTIVE'
+                      : profile.vipPreview
+                      ? 'VIP PREVIEW ACTIVE'
                       : profile.vip
                       ? 'VIP ACTIVE'
                       : snapshot.data == null
@@ -1816,37 +2858,37 @@ class _GameScreenState extends State<GameScreen>
                 ),
               ),
             ),
-            if (!profile.testEdition)
-              TextButton(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        busy = true;
-                        update(() {});
-                        try {
-                          final restored = await widget.commerce.restore();
-                          if (restored.contains(vipProduct)) {
-                            if (!profile.vip) {
-                              await profile.applyProducts(restored);
-                            }
-                            message('VIP restored.');
-                          } else {
-                            message('No VIP purchase could be restored.');
-                          }
-                        } catch (_) {
-                          message('Restore is unavailable. Try again later.');
-                        } finally {
-                          busy = false;
-                          if (context.mounted) update(() {});
-                        }
-                      },
-                child: const Text('RESTORE VIP'),
-              ),
+            if (!profile.testEdition) restoreVipButton(context, update),
           ],
         ),
       ),
     );
   }
+
+  Widget restoreVipButton(BuildContext context, StateSetter update) =>
+      TextButton(
+        onPressed: busy
+            ? null
+            : () async {
+                busy = true;
+                update(() {});
+                try {
+                  final restored = await widget.commerce.restore();
+                  if (restored.contains(vipProduct)) {
+                    if (!profile.vip) await profile.applyProducts(restored);
+                    message('VIP restored.');
+                  } else {
+                    message('No VIP purchase could be restored.');
+                  }
+                } catch (_) {
+                  message('Restore is unavailable. Try again later.');
+                } finally {
+                  busy = false;
+                  if (context.mounted) update(() {});
+                }
+              },
+        child: const Text('RESTORE VIP'),
+      );
 
   bool get stageSkipOffered =>
       widget.commerce.rewardedStageSkip != null &&
@@ -1860,7 +2902,7 @@ class _GameScreenState extends State<GameScreen>
       return;
     }
     final level = game.level;
-    setState(() => busy = true);
+    _setAdBusy(true);
     try {
       final earned = await showAd();
       if (!mounted) return;
@@ -1869,13 +2911,15 @@ class _GameScreenState extends State<GameScreen>
           game.isCampaignRetry(level) &&
           profile.skipStage(level, DateTime.now())) {
         game.startCampaign(level + 1);
+        awaitingStart = false;
+        manualPause = false;
       } else {
         message('No skip earned. You can retry this stage.');
       }
     } catch (_) {
       if (mounted) message('Ad unavailable. You can retry this stage.');
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted) _setAdBusy(false);
     }
   }
 
@@ -1905,11 +2949,15 @@ class _GameScreenState extends State<GameScreen>
     final retryAd = shouldShowRetryAd(stage);
     final progressionAd =
         !game.endless &&
-        stage > game.level &&
+        game.hunt == null &&
+        stage >
+            (awaitingStart && !_resumeCurrentCampaign
+                ? profile.lastCampaign
+                : game.level) &&
         profile.campaignAdDue &&
         campaignAdReady;
     if (retryAd || progressionAd) {
-      setState(() => busy = true);
+      _setAdBusy(true);
       try {
         var shown = false;
         try {
@@ -1926,7 +2974,7 @@ class _GameScreenState extends State<GameScreen>
                 builder: (dialogContext) => AlertDialog(
                   title: const Text('Orbit Arrow VIP'),
                   content: const Text(
-                    'Play without ads or stage entry fees and get Royal Comet and Omega Sovereign.',
+                    'Play without ads or stage entry fees. VIP includes every Armory arrow and wheel, plus customizable arena colors and effects.',
                   ),
                   actions: [
                     FilledButton(
@@ -1945,10 +2993,10 @@ class _GameScreenState extends State<GameScreen>
           if (progressionAd) profile.recordCampaignAd();
         }
       } finally {
-        if (mounted) setState(() => busy = false);
+        if (mounted) _setAdBusy(false);
       }
     }
-    if (mounted) game.startCampaign(stage);
+    if (mounted && game.startCampaign(stage)) startPlaying();
   }
 
   Future<void> stages() async {
@@ -1957,104 +3005,113 @@ class _GameScreenState extends State<GameScreen>
     var syncing = false;
     final sync = profile.syncCampaignWithPlayGames;
     await sheet(
-      '250 ORBITS · 5 WORLDS',
-      (context, update) => SizedBox(
-        height: math.min(510.0, MediaQuery.sizeOf(context).height * .6),
-        child: ListView.builder(
-          itemCount: sync == null ? 5 : 6,
-          itemBuilder: (context, index) {
-            if (sync != null && index == 0) {
+      'CAMPAIGN STAGES',
+      (context, update) => ListenableBuilder(
+        listenable: profile,
+        builder: (context, _) => SizedBox(
+          height: math.min(510.0, MediaQuery.sizeOf(context).height * .6),
+          child: ListView.builder(
+            itemCount: sync == null ? 5 : 6,
+            itemBuilder: (context, index) {
+              if (sync != null && index == 0) {
+                return Column(
+                  children: [
+                    const Text(
+                      'Reinstalled or cleared app data? Restore progress with the Play Games account you used before.',
+                    ),
+                    OutlinedButton(
+                      onPressed: syncing
+                          ? null
+                          : () async {
+                              update(() {
+                                syncing = true;
+                                syncStatus = null;
+                              });
+                              final synced = await sync();
+                              if (!context.mounted) return;
+                              update(() {
+                                syncing = false;
+                                syncStatus = synced
+                                    ? 'Campaign synced with Google Play Games.'
+                                    : 'Restore unavailable. Check your Play Games account and connection, then retry.';
+                              });
+                            },
+                      child: Text(syncing ? 'RESTORING…' : 'RESTORE PROGRESS'),
+                    ),
+                    if (syncStatus != null) Text(syncStatus!),
+                  ],
+                );
+              }
+              final world = sync == null ? index : index - 1;
               return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  OutlinedButton(
-                    onPressed: syncing
-                        ? null
-                        : () async {
-                            update(() {
-                              syncing = true;
-                              syncStatus = null;
-                            });
-                            final synced = await sync();
-                            if (!context.mounted) return;
-                            update(() {
-                              syncing = false;
-                              syncStatus = synced
-                                  ? 'Campaign synced with Google Play Games.'
-                                  : 'Sync unavailable. Check your Play Games account and connection, then retry.';
-                            });
-                          },
-                    child: Text(syncing ? 'SYNCING…' : 'SYNC STAGES'),
-                  ),
-                  if (syncStatus != null) Text(syncStatus!),
-                ],
-              );
-            }
-            final world = sync == null ? index : index - 1;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text(
-                    '${world + 1}  ${worldNames[world].toUpperCase()}',
-                    style: TextStyle(
-                      color: worldColors[world],
-                      fontWeight: FontWeight.w900,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      '${world + 1}  ${worldNames[world].toUpperCase()}',
+                      style: TextStyle(
+                        color: worldColors[world],
+                        fontWeight: FontWeight.w900,
+                      ),
                     ),
                   ),
-                ),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: List.generate(50, (index) {
-                    final n = world * 50 + index + 1;
-                    final available = profile.canSelectStage(n);
-                    return SizedBox(
-                      width: 62,
-                      height: 57,
-                      child: OutlinedButton(
-                        style: OutlinedButton.styleFrom(
-                          padding: EdgeInsets.zero,
-                          foregroundColor: available
-                              ? worldColors[world]
-                              : Colors.white30,
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: List.generate(50, (index) {
+                      final n = world * 50 + index + 1;
+                      final available = profile.canSelectStage(n);
+                      return SizedBox(
+                        width: 62,
+                        height: 57,
+                        child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            padding: EdgeInsets.zero,
+                            foregroundColor: available
+                                ? worldColors[world]
+                                : Colors.white30,
+                          ),
+                          onPressed: () {
+                            if (!available) {
+                              message(
+                                'Clear stage ${profile.unlocked} to advance.',
+                              );
+                              return;
+                            }
+                            if (profile.gems < profile.stagePrice(n)) {
+                              message('You need 5 gems to enter this stage.');
+                              return;
+                            }
+                            selected = n;
+                            Navigator.pop(context);
+                          },
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                available ? '$n' : '🔒 $n',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              Text(
+                                profile.stagePrice(n) > 0 && available
+                                    ? '5 💎'
+                                    : '★' * (profile.stars[n] ?? 0),
+                                style: const TextStyle(
+                                  color: gold,
+                                  fontSize: 10,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        onPressed: () {
-                          if (!available) {
-                            message(
-                              'Clear stage ${profile.unlocked} to advance.',
-                            );
-                            return;
-                          }
-                          if (profile.gems < profile.stagePrice(n)) {
-                            message('You need 5 gems to enter this stage.');
-                            return;
-                          }
-                          selected = n;
-                          Navigator.pop(context);
-                        },
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              available ? '$n' : '🔒 $n',
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                            Text(
-                              profile.stagePrice(n) > 0 && available
-                                  ? '5 💎'
-                                  : '★' * (profile.stars[n] ?? 0),
-                              style: const TextStyle(color: gold, fontSize: 10),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  }),
-                ),
-              ],
-            );
-          },
+                      );
+                    }),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -2066,8 +3123,7 @@ class _GameScreenState extends State<GameScreen>
     if (busy || (game.continued && !profile.testEdition)) {
       return;
     }
-    setState(() => busy = true);
-    game.paused = true;
+    _setAdBusy(true);
     try {
       final earned =
           profile.fullAccess || await widget.commerce.rewardedContinue();
@@ -2080,454 +3136,1049 @@ class _GameScreenState extends State<GameScreen>
     } catch (_) {
       message('Ad unavailable. You can restart survival.');
     } finally {
-      game.paused = manualPause;
-      game.resetClock();
-      if (mounted) setState(() => busy = false);
+      if (mounted) _setAdBusy(false);
     }
   }
 
-  Widget button(String text, VoidCallback action, {Color? color}) => TextButton(
-    onPressed: action,
-    style: TextButton.styleFrom(
-      foregroundColor: color ?? cyan,
-      textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+  Widget button(String text, VoidCallback action, {Color? color}) => Builder(
+    builder: (context) => TextButton(
+      onPressed: action,
+      style: TextButton.styleFrom(
+        foregroundColor: Theme.of(context).brightness == Brightness.light
+            ? color == gold
+                  ? Theme.of(context).colorScheme.secondary
+                  : Theme.of(context).colorScheme.primary
+            : color ?? cyan,
+        textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      ),
+      child: Text(text),
     ),
-    child: Text(text),
   );
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: Focus(
-        focusNode: keyboard,
-        autofocus: true,
-        onKeyEvent: (node, event) {
-          // Ignore repeat events; one press launches at most one arrow.
-          if (event is KeyDownEvent && !modal) {
-            if (event.logicalKey == LogicalKeyboardKey.space) {
-              game.shoot();
-              return KeyEventResult.handled;
-            }
-            if (event.logicalKey == LogicalKeyboardKey.escape ||
-                event.logicalKey == LogicalKeyboardKey.keyP) {
-              togglePause();
-              return KeyEventResult.handled;
-            }
-          }
-          return KeyEventResult.ignored;
-        },
+
+  void playEndless() {
+    if (busy || modal || game.backgrounded) return;
+    game.startEndless();
+    startPlaying();
+  }
+
+  Future<void> endlessMenu() async {
+    if (game.endless && game.phase == Phase.playing) return;
+    var play = false;
+    await sheet(
+      'ENDLESS',
+      (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('Survive as many waves as you can with 3 hearts.'),
+          const SizedBox(height: 12),
+          FilledButton(
+            onPressed: () {
+              play = true;
+              Navigator.pop(context);
+            },
+            child: const Text('PLAY ENDLESS'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && play) playEndless();
+  }
+
+  Future<void> huntMenu() async {
+    int? selected;
+    const puzzlesPerPage = 10;
+    final firstUncleared =
+        Iterable<int>.generate(
+          huntPuzzles.length,
+          (index) => index + 1,
+        ).firstWhere(
+          (puzzle) => !profile.huntMedals.containsKey(puzzle),
+          orElse: () => huntPuzzles.length,
+        );
+    var page =
+        ((game.hunt == null ? firstUncleared : game.huntNumber) - 1) ~/
+        puzzlesPerPage;
+    await sheet('TARGET HUNT', (context, update) {
+      final first = page * puzzlesPerPage + 1;
+      final last = math.min(first + puzzlesPerPage - 1, huntPuzzles.length);
+      return SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Hit the gold targets before you run out of arrows.'),
+            const SizedBox(height: 6),
+            Text(
+              '${huntPuzzles.length} puzzles · Earn 10 Gold Stars to unlock Bullseye.',
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                IconButton(
+                  tooltip: 'Previous Hunts',
+                  onPressed: page == 0 ? null : () => update(() => page--),
+                  icon: const Icon(Icons.chevron_left),
+                ),
+                Text('Puzzles $first–$last'),
+                IconButton(
+                  tooltip: 'Next Hunts',
+                  onPressed: last == huntPuzzles.length
+                      ? null
+                      : () => update(() => page++),
+                  icon: const Icon(Icons.chevron_right),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (var puzzle = first; puzzle <= last; puzzle++)
+                  OutlinedButton(
+                    onPressed: () {
+                      selected = puzzle;
+                      Navigator.pop(context);
+                    },
+                    child: Text(
+                      'HUNT $puzzle${switch (profile.huntMedals[puzzle]) {
+                        2 => ' ★',
+                        1 => ' ✓',
+                        _ => '',
+                      }}',
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    });
+    if (selected case final puzzle?) await openHunt(puzzle);
+  }
+
+  bool huntProgressionAdDue(int puzzle) {
+    final wonHunt = game.hunt != null && game.phase == Phase.won;
+    final previousClear = wonHunt
+        ? game.huntNumber
+        : profile._huntClearBeforeAd;
+    return widget.commerce.campaignAd != null &&
+        !profile.fullAccess &&
+        (awaitingStart || wonHunt) &&
+        previousClear != null &&
+        previousClear != puzzle;
+  }
+
+  Future<void> openHunt(int puzzle) async {
+    if (!mounted || busy || modal) return;
+    final samePuzzle = game.hunt != null && game.huntNumber == puzzle;
+    if (samePuzzle && game.phase == Phase.playing) return;
+    final showAd = widget.commerce.campaignAd;
+    final retryAd = game.huntRetryAdDue(puzzle);
+    final progressionAd = huntProgressionAdDue(puzzle);
+    if (showAd != null && (retryAd || progressionAd)) {
+      _setAdBusy(true);
+      try {
+        if (await showAd()) {
+          _lastCampaignAd = DateTime.now();
+        }
+      } catch (_) {
+        // Continue to the selected puzzle when an ad cannot be shown.
+      } finally {
+        if (mounted) _setAdBusy(false);
+      }
+    }
+    if (!mounted) return;
+    if (profile._huntClearBeforeAd case final cleared? when cleared != puzzle) {
+      profile._huntClearBeforeAd = null;
+      unawaited(profile.save());
+    }
+    game.startHunt(puzzle);
+    startPlaying();
+  }
+
+  Widget menuActions() => Wrap(
+    alignment: WrapAlignment.center,
+    spacing: 4,
+    children: [
+      button('STAGES', stages),
+      button('ENDLESS', endlessMenu),
+      button('HUNT', huntMenu),
+      button('ARMORY', armory),
+    ],
+  );
+
+  Widget campaignMap() => ListenableBuilder(
+    listenable: profile,
+    builder: (context, _) {
+      final page = mapPage ?? (game.level - 1) ~/ 10;
+      final first = page * 10 + 1;
+      final world = page ~/ 5;
+      final light = Theme.of(context).brightness == Brightness.light;
+      final base = light ? Theme.of(context).colorScheme.surface : ink;
+      final accent = light
+          ? Color.lerp(worldColors[world], ink, .55)!
+          : worldColors[world];
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: RadialGradient(
+            center: Alignment.topCenter,
+            radius: .9,
+            colors: [accent.withValues(alpha: .24), base],
+          ),
+          color: base,
+        ),
         child: Center(
-          child: FittedBox(
-            fit: BoxFit.contain,
-            child: SizedBox(
-              width: 420,
-              height: 760,
-              child: Stack(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'CAMPAIGN MAP',
+                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '${profile.stars.values.where((stars) => stars > 0).length} / 250 stages cleared',
+              ),
+              const SizedBox(height: 25),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Positioned.fill(
-                    child: RepaintBoundary(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTapDown: (_) {
-                          keyboard.requestFocus();
-                          game.shoot();
-                        },
-                        child: CustomPaint(painter: OrbitPainter(game)),
-                      ),
-                    ),
+                  IconButton(
+                    tooltip: 'Previous sector',
+                    onPressed: page == 0
+                        ? null
+                        : () => setState(() => mapPage = page - 1),
+                    icon: const Icon(Icons.chevron_left),
                   ),
-                  // Pointer events in buttons never reach the playfield gesture detector.
-                  Positioned(
-                    top: 10,
-                    left: 16,
-                    right: 16,
-                    child: ListenableBuilder(
-                      listenable: Listenable.merge([game.hud, profile]),
-                      builder: (context, _) => Column(
-                        children: [
-                          Row(
-                            children: [
-                              button(
-                                game.endless
-                                    ? '∞ WAVE ${game.wave}'
-                                    : 'STAGE ${game.level.toString().padLeft(3, '0')}',
-                                () {
-                                  stages();
-                                },
-                              ),
-                              const Spacer(),
-                              gemBalance(),
-                              IconButton(
-                                tooltip: 'Pause / resume (P)',
-                                onPressed: togglePause,
-                                icon: Icon(
-                                  manualPause ? Icons.play_arrow : Icons.pause,
-                                  size: 22,
-                                ),
-                              ),
-                            ],
-                          ),
-                          if (canOfferGemAd)
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  gemAdButton(() {
-                                    if (!modal) claimRewardedGems();
-                                  }),
-                                  if (profile.gemClaimsLeft(DateTime.now()) > 0)
-                                    Text(
-                                      '${profile.gemClaimsLeft(DateTime.now())} left today',
-                                      style: const TextStyle(
-                                        color: Colors.white60,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          Row(
-                            children: [
-                              Text(
-                                worldNames[game.stage.world].toUpperCase(),
-                                style: TextStyle(
-                                  color: game.color,
-                                  fontSize: 10,
-                                  letterSpacing: 2,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                game.endless
-                                    ? '${'❤️' * game.hearts}${'♡' * (3 - game.hearts)}'
-                                    : (game.level == 250
-                                          ? 'FINAL BOSS'
-                                          : game.stage.boss
-                                          ? 'BOSS ORBIT'
-                                          : 'PRECISION RUN'),
-                                style: const TextStyle(
-                                  color: Colors.white60,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          if (game.endless)
-                            Text(
-                              'BEST WAVE ${profile.bestWave}  ·  SCORE ${game.score}',
-                              style: const TextStyle(
-                                color: Colors.white54,
-                                fontSize: 10,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    left: 30,
-                    right: 30,
-                    bottom: 83,
-                    child: ValueListenableBuilder<int>(
-                      valueListenable: game.hud,
-                      builder: (context, _, child) => IgnorePointer(
-                        child: Column(
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  game.fever > 0
-                                      ? 'GOLDEN FEVER · 2× GEMS'
-                                      : 'RAPID FIRE → GOLDEN FEVER',
-                                  style: TextStyle(
-                                    color: game.fever > 0
-                                        ? gold
-                                        : Colors.white54,
-                                    fontSize: 9,
-                                    letterSpacing: 1,
-                                  ),
-                                ),
-                                Text(
-                                  '${game.arrowsToHit} LEFT',
-                                  style: const TextStyle(
-                                    color: cyan,
-                                    fontSize: 10,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(3),
-                              child: LinearProgressIndicator(
-                                value: game.feverFraction.clamp(0.0, 1.0),
-                                minHeight: 4,
-                                color: gold,
-                                backgroundColor: Colors.white12,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              switch (defaultTargetPlatform) {
-                                TargetPlatform.android ||
-                                TargetPlatform.iOS => 'TAP TO LAUNCH',
-                                _ => 'CLICK OR PRESS SPACE TO LAUNCH',
-                              },
-                              style: const TextStyle(
-                                color: Colors.white38,
-                                fontSize: 10,
-                                letterSpacing: 2,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    bottom: 12,
-                    left: 10,
-                    right: 10,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  SizedBox(
+                    width: 220,
+                    child: Column(
                       children: [
-                        button('ARMORY', () {
-                          armory();
-                        }),
-                        button('∞ ENDLESS', () {
-                          if (busy) return;
-                          setState(() {
-                            manualPause = false;
-                            game.paused = false;
-                            game.startEndless();
-                          });
-                        }),
-                        button(profile.testEdition ? 'TEST' : 'VIP', () {
-                          store();
-                        }, color: gold),
-                        if (!kIsWeb &&
-                            defaultTargetPlatform == TargetPlatform.android)
-                          IconButton(
-                            tooltip: profile.sound
-                                ? 'Mute sound'
-                                : 'Enable sound',
-                            onPressed: () {
-                              setState(() => profile.sound = !profile.sound);
-                              if (profile.sound) {
-                                game.playSound('hit');
-                              } else {
-                                game.stopSound();
-                              }
-                              unawaited(profile.save());
-                            },
-                            icon: Icon(
-                              profile.sound
-                                  ? Icons.volume_up
-                                  : Icons.volume_off,
-                              size: 18,
-                            ),
+                        Text(
+                          worldNames[world],
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
                           ),
-                        if (!kIsWeb &&
-                            (defaultTargetPlatform == TargetPlatform.android ||
-                                defaultTargetPlatform == TargetPlatform.iOS))
-                          IconButton(
-                            tooltip: profile.haptics
-                                ? 'Turn vibration off'
-                                : 'Turn vibration on',
-                            onPressed: () {
-                              setState(
-                                () => profile.haptics = !profile.haptics,
-                              );
-                              game._haptic(heavy: true);
-                              unawaited(profile.save());
-                            },
-                            icon: Icon(
-                              profile.haptics
-                                  ? Icons.vibration
-                                  : Icons.phone_android,
-                              size: 18,
-                              color: profile.haptics ? cyan : Colors.white38,
-                            ),
-                          ),
+                        ),
+                        Text('Stages $first–${first + 9}'),
                       ],
                     ),
                   ),
-                  Positioned.fill(
-                    child: ValueListenableBuilder<int>(
-                      valueListenable: game.hud,
-                      builder: (context, _, child) {
-                        if (game.phase == Phase.playing && !manualPause) {
-                          return const SizedBox.shrink();
-                        }
-                        return ColoredBox(
-                          color: ink.withValues(alpha: .9),
-                          child: Center(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 32,
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    manualPause
-                                        ? Icons.pause_circle_outline
-                                        : game.phase == Phase.won
-                                        ? Icons.auto_awesome
-                                        : Icons.crisis_alert,
-                                    size: 52,
-                                    color: game.phase == Phase.lost
-                                        ? red
-                                        : gold,
-                                  ),
-                                  const SizedBox(height: 20),
-                                  Text(
-                                    manualPause
-                                        ? 'ORBIT PAUSED'
-                                        : game.phase == Phase.won
-                                        ? (game.level == 250
-                                              ? 'OMEGA CONQUERED'
-                                              : 'ORBIT LOCKED')
-                                        : game.endless
-                                        ? 'SURVIVAL COMPLETE'
-                                        : 'DEFLECTED',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 27,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 2,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 14),
-                                  if (!manualPause)
-                                    Text(
-                                      game.phase == Phase.won
-                                          ? '${'★' * game.rating}${'☆' * (3 - game.rating)}\n+${game.reward} 💎  ·  ${game.score} POINTS'
-                                          : '${game.failure}\n${game.endless ? 'Wave ${game.wave} · Best ${profile.bestWave}\n' : ''}${game.score} POINTS',
-                                      textAlign: TextAlign.center,
-                                      style: const TextStyle(
-                                        color: gold,
-                                        height: 1.7,
-                                        fontSize: 16,
-                                      ),
-                                    ),
-                                  const SizedBox(height: 22),
-                                  if (manualPause) ...[
-                                    FilledButton(
-                                      onPressed: togglePause,
-                                      child: const Text('RESUME'),
-                                    ),
-                                    button('STAGES', () {
-                                      stages();
-                                    }),
-                                  ] else if (game.phase == Phase.won) ...[
-                                    FilledButton(
-                                      onPressed: busy
-                                          ? null
-                                          : () {
-                                              if (game.level == 250) {
-                                                stages();
-                                              } else {
-                                                openStage(game.level + 1);
-                                              }
-                                            },
-                                      child: Text(
-                                        game.level == 250
-                                            ? 'EXPLORE ALL STAGES'
-                                            : profile.stagePrice(
-                                                    game.level + 1,
-                                                  ) ==
-                                                  0
-                                            ? 'NEXT STAGE →'
-                                            : 'NEXT STAGE · 5 💎',
-                                      ),
-                                    ),
-                                    button(
-                                      'REPLAY FOR STARS',
-                                      () => game.startCampaign(game.level),
-                                    ),
-                                  ] else if (game.endless) ...[
-                                    if (!game.continued || profile.testEdition)
-                                      FilledButton(
-                                        onPressed: busy
-                                            ? null
-                                            : rewardedContinue,
-                                        child: Text(
-                                          profile.fullAccess
-                                              ? 'RESTORE 3 HEARTS'
-                                              : 'WATCH AD · RESTORE 3 HEARTS',
-                                        ),
-                                      ),
-                                    OutlinedButton(
-                                      onPressed: busy
-                                          ? null
-                                          : game.startEndless,
-                                      child: const Text('RESTART RUN'),
-                                    ),
-                                  ] else ...[
-                                    FilledButton(
-                                      onPressed: busy
-                                          ? null
-                                          : () => openStage(game.level),
-                                      child: Text(
-                                        shouldShowRetryAd(game.level)
-                                            ? 'RETRY · AD BREAK'
-                                            : 'RETRY STAGE',
-                                      ),
-                                    ),
-                                    if (stageSkipOffered)
-                                      OutlinedButton(
-                                        onPressed: busy
-                                            ? null
-                                            : watchAdToSkipStage,
-                                        child: Text(
-                                          busy
-                                              ? 'LOADING AD…'
-                                              : 'WATCH AD · SKIP STAGE',
-                                        ),
-                                      ),
-                                  ],
-                                  button('ARROW ARMORY', () {
-                                    armory();
-                                  }),
-                                  button('CAMPAIGN STAGES', () {
-                                    stages();
-                                  }),
-                                  Text(
-                                    'BEST SCORE ${profile.bestScore}',
-                                    style: const TextStyle(
-                                      fontSize: 10,
-                                      color: Colors.white38,
-                                    ),
-                                  ),
-                                  if (profile.storageError != null)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 12),
-                                      child: Text(
-                                        profile.storageError!,
-                                        textAlign: TextAlign.center,
-                                        style: const TextStyle(
-                                          fontSize: 11,
-                                          color: red,
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
+                  IconButton(
+                    tooltip: 'Next sector',
+                    onPressed: page == 24
+                        ? null
+                        : () => setState(() => mapPage = page + 1),
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ],
+              ),
+              SizedBox(
+                width: 360,
+                height: 184,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: CustomPaint(painter: _CampaignRoute(accent)),
+                    ),
+                    for (var index = 0; index < 10; index++)
+                      stageNode(first + index, index, accent, base),
+                  ],
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: () => playCampaignSelection(game.level),
+                icon: const Icon(Icons.play_arrow),
+                label: Text(
+                  game.level == 1 && (profile.stars[1] ?? 0) == 0
+                      ? 'PLAY STAGE 1'
+                      : 'CONTINUE STAGE ${game.level}${profile.stagePrice(game.level) > 0 ? ' · 5 💎' : ''}',
+                ),
+              ),
+              const SizedBox(height: 8),
+              menuActions(),
+              if (canOfferGemAd) ...[
+                gemAdButton(() => claimRewardedGems()),
+                if (profile.gemClaimsLeft(DateTime.now()) > 0)
+                  Text('${profile.gemClaimsLeft(DateTime.now())} left today'),
+              ],
+              const SizedBox(height: 6),
+              gemBalance(),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget stageNode(int stage, int index, Color accent, Color base) {
+    final point = _campaignPoint(index);
+    final available = profile.canSelectStage(stage);
+    final current = stage == game.level;
+    final stars = profile.stars[stage] ?? 0;
+    return Positioned(
+      left: point.dx - 29,
+      top: point.dy - 27,
+      width: 58,
+      height: 54,
+      child: OutlinedButton(
+        style: OutlinedButton.styleFrom(
+          padding: EdgeInsets.zero,
+          foregroundColor: current ? base : accent,
+          backgroundColor: current ? accent : base,
+          disabledBackgroundColor: base,
+          disabledForegroundColor: accent.withValues(alpha: .5),
+          side: BorderSide(
+            color: available ? accent : accent.withValues(alpha: .27),
+          ),
+        ),
+        onPressed: !available || busy
+            ? null
+            : () => playCampaignSelection(stage),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text('$stage', style: const TextStyle(fontWeight: FontWeight.w900)),
+            if (!available)
+              const Icon(Icons.lock_outline, size: 12)
+            else if (stars > 0)
+              Text('★' * stars, style: const TextStyle(fontSize: 9))
+            else if (profile.stagePrice(stage) > 0)
+              const Text('5 💎', style: TextStyle(fontSize: 9)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> sequelFeedback() async {
+    String? vote;
+    var suggestion = '';
+    await sheet(
+      'ORBIT ARROW 2',
+      (context, update) => SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Would you play Orbit Arrow 2?'),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final answer in ['Yes', 'Maybe', 'No'])
+                  ChoiceChip(
+                    label: Text(answer),
+                    selected: vote == answer,
+                    onSelected: (_) => update(() => vote = answer),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              decoration: const InputDecoration(
+                labelText: 'What would you like to see? (optional)',
+              ),
+              minLines: 2,
+              maxLines: 4,
+              maxLength: 500,
+              onChanged: (value) => suggestion = value,
+            ),
+            FilledButton(
+              onPressed: vote == null
+                  ? null
+                  : () => shareSequelFeedback(vote!, suggestion.trim()),
+              child: Text(
+                orbitFeedbackEmail.isEmpty
+                    ? 'SHARE FEEDBACK'
+                    : 'EMAIL FEEDBACK',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> shareSequelFeedback(String vote, String suggestion) async {
+    final feedback = [
+      'Orbit Arrow 2 feedback from a Stage 250 finisher',
+      'Would play: $vote',
+      if (suggestion.isNotEmpty) 'Suggestion: $suggestion',
+    ].join('\n');
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        await const MethodChannel('orbit_arrow/feedback').invokeMethod<void>(
+          'compose',
+          {'email': orbitFeedbackEmail, 'text': feedback},
+        );
+        return;
+      } on PlatformException {
+        // Copy the response when a compatible app cannot open it.
+      } on MissingPluginException {
+        // The clipboard also supports builds without the Android channel.
+      }
+    }
+    await Clipboard.setData(ClipboardData(text: feedback));
+    message('Feedback copied.');
+  }
+
+  Widget campaignVictory() => Theme(
+    data: OrbitApp._dark,
+    child: ColoredBox(
+      color: ink.withValues(alpha: .94),
+      child: Center(
+        child: Container(
+          width: 366,
+          padding: const EdgeInsets.fromLTRB(24, 30, 24, 18),
+          decoration: BoxDecoration(
+            gradient: const RadialGradient(
+              center: Alignment.topCenter,
+              radius: 1.15,
+              colors: [Color(0xFF334261), ink],
+            ),
+            borderRadius: BorderRadius.circular(26),
+            border: Border.all(color: gold.withValues(alpha: .65)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CustomPaint(size: Size.square(110), painter: _OrbitMark()),
+              const SizedBox(height: 12),
+              const Text(
+                'CAMPAIGN\nCOMPLETE',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: gold,
+                  fontSize: 35,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 2,
+                  height: 1.05,
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text('You cleared all 250 stages.'),
+              Text(
+                '${'★' * game.rating}  ·  +${game.reward} gems',
+                style: const TextStyle(color: gold),
+              ),
+              const SizedBox(height: 26),
+              const Text(
+                'Would you play Orbit Arrow 2?',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: sequelFeedback,
+                child: const Text('GIVE FEEDBACK'),
+              ),
+              Wrap(
+                alignment: WrapAlignment.center,
+                children: [
+                  button('BACK TO MAP', backToMap),
+                  button('REPLAY FOR STARS', () => openStage(game.level)),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  List<Widget> topActions() => [
+    button(profile.testEdition ? 'TEST' : 'VIP', store, color: gold),
+    SizedBox.square(
+      dimension: 48,
+      child: IconButton(
+        tooltip: 'Settings',
+        onPressed: settings,
+        icon: const Icon(Icons.settings_outlined),
+      ),
+    ),
+  ];
+
+  Widget stageToolbar() => ListenableBuilder(
+    listenable: Listenable.merge([game.hud, profile]),
+    builder: (context, _) {
+      if (manualPause || game.phase != Phase.playing) {
+        return const SizedBox.shrink();
+      }
+      if (awaitingStart) {
+        return Padding(
+          padding: const EdgeInsets.only(right: 12),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: topActions(),
+          ),
+        );
+      }
+      return Theme(
+        data: OrbitApp._dark,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      button(
+                        game.hunt != null
+                            ? 'HUNT ${game.huntNumber}'
+                            : game.endless
+                            ? 'WAVE ${game.wave}'
+                            : 'STAGE ${game.level.toString().padLeft(3, '0')}',
+                        backToMap,
+                      ),
+                      const Spacer(),
+                      Flexible(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: gemBalance(),
+                        ),
+                      ),
+                      ...topActions(),
+                      SizedBox.square(
+                        dimension: 48,
+                        child: IconButton(
+                          tooltip: 'Pause / resume (P)',
+                          onPressed: togglePause,
+                          icon: const Icon(Icons.pause),
+                        ),
+                      ),
+                    ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            game.hunt != null
+                                ? 'TARGET HUNT'
+                                : game.endless
+                                ? 'ENDLESS'
+                                : 'CAMPAIGN · ${worldNames[game.stage.world].toUpperCase()}',
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: game.color,
+                              fontSize: 10,
+                              letterSpacing: 1.5,
                             ),
                           ),
-                        );
-                      },
+                        ),
+                        const Spacer(),
+                        Text(
+                          game.hunt != null
+                              ? game.hunt!.ordered
+                                    ? 'HIT IN ORDER'
+                                    : 'HIT GOLD TARGETS'
+                              : game.endless
+                              ? '${'❤️' * game.hearts}${'♡' * (3 - game.hearts)}'
+                              : game.level == 250
+                              ? 'FINAL BOSS'
+                              : game.stage.boss
+                              ? 'BOSS STAGE'
+                              : '',
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
+                  if (game.endless)
+                    Text(
+                      'BEST WAVE ${profile.bestWave}  ·  SCORE ${game.score}',
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 10,
+                      ),
+                    ),
                 ],
               ),
             ),
           ),
         ),
+      );
+    },
+  );
+
+  Widget stageActions() => ValueListenableBuilder<int>(
+    valueListenable: game.hud,
+    builder: (context, _, child) {
+      if (awaitingStart || manualPause || game.phase != Phase.playing) {
+        return const SizedBox.shrink();
+      }
+      return Theme(
+        data: OrbitApp._dark,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SizedBox(
+              height: 48,
+              child: Row(
+                children: [
+                  Expanded(child: button('CAMPAIGN', backToMap)),
+                  Expanded(child: button('ENDLESS', endlessMenu)),
+                  Expanded(child: button('HUNT', huntMenu)),
+                  Expanded(child: button('ARMORY', armory)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: AnnotatedRegion<SystemUiOverlayStyle>(
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarIconBrightness: Brightness.light,
+        systemNavigationBarContrastEnforced: false,
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            key: const ValueKey('arena-backdrop'),
+            child: CustomPaint(painter: _backdropPainter),
+          ),
+          SafeArea(
+            child: Focus(
+              focusNode: keyboard,
+              autofocus: true,
+              onKeyEvent: (node, event) {
+                // Ignore repeat events; one press launches at most one arrow.
+                if (event is KeyDownEvent && !modal) {
+                  if (event.logicalKey == LogicalKeyboardKey.space) {
+                    if (awaitingStart && game.phase == Phase.playing) {
+                      playCampaignSelection(game.level);
+                    } else {
+                      game.shoot();
+                    }
+                    return KeyEventResult.handled;
+                  }
+                  if (event.logicalKey == LogicalKeyboardKey.escape ||
+                      event.logicalKey == LogicalKeyboardKey.keyP) {
+                    togglePause();
+                    return KeyEventResult.handled;
+                  }
+                }
+                return KeyEventResult.ignored;
+              },
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final scale = math.min(
+                    constraints.maxWidth / 420,
+                    constraints.maxHeight / 760,
+                  );
+                  final logicalHeight = scale > 0
+                      ? constraints.maxHeight / scale
+                      : 760.0;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      FittedBox(
+                        fit: BoxFit.contain,
+                        child: SizedBox(
+                          width: 420,
+                          height: logicalHeight,
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: RepaintBoundary(
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTapDown: (_) {
+                                      keyboard.requestFocus();
+                                      game.shoot();
+                                    },
+                                    child: Center(
+                                      child: SizedBox(
+                                        width: 420,
+                                        height: 760,
+                                        child: CustomPaint(
+                                          painter: _arenaPainter,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Positioned(
+                                left: 30,
+                                right: 30,
+                                bottom: scale > 0 ? 15 + 48 / scale : 72,
+                                child: ListenableBuilder(
+                                  listenable: Listenable.merge([
+                                    game.hud,
+                                    game.feverMeter,
+                                  ]),
+                                  builder: (context, child) => IgnorePointer(
+                                    child: Column(
+                                      children: [
+                                        Row(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Text(
+                                              game.hunt != null
+                                                  ? 'TARGET HUNT'
+                                                  : game.fever > 0
+                                                  ? 'GOLDEN FEVER · 2× GEMS'
+                                                  : 'RAPID FIRE → GOLDEN FEVER',
+                                              style: TextStyle(
+                                                color: game.fever > 0
+                                                    ? gold
+                                                    : Colors.white54,
+                                                fontSize: 9,
+                                                letterSpacing: 1,
+                                              ),
+                                            ),
+                                            Text(
+                                              '${game.arrowsToHit} LEFT',
+                                              style: const TextStyle(
+                                                color: cyan,
+                                                fontSize: 10,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 8),
+                                        ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            3,
+                                          ),
+                                          child: LinearProgressIndicator(
+                                            value: game.feverFraction.clamp(
+                                              0.0,
+                                              1.0,
+                                            ),
+                                            minHeight: 4,
+                                            color: gold,
+                                            backgroundColor: Colors.white12,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 16),
+                                        Text(
+                                          switch (defaultTargetPlatform) {
+                                            TargetPlatform.android ||
+                                            TargetPlatform.iOS =>
+                                              'TAP TO LAUNCH',
+                                            _ =>
+                                              'CLICK OR PRESS SPACE TO LAUNCH',
+                                          },
+                                          style: const TextStyle(
+                                            color: Colors.white38,
+                                            fontSize: 10,
+                                            letterSpacing: 2,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Positioned.fill(
+                                child: ValueListenableBuilder<int>(
+                                  valueListenable: game.hud,
+                                  builder: (context, _, child) {
+                                    if (!manualPause &&
+                                        game.phase == Phase.won &&
+                                        game.level == 250 &&
+                                        game.hunt == null) {
+                                      return campaignVictory();
+                                    }
+                                    if (awaitingStart &&
+                                        game.phase == Phase.playing) {
+                                      return campaignMap();
+                                    }
+                                    if (game.phase == Phase.playing &&
+                                        !manualPause) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    final revealCollision =
+                                        !manualPause &&
+                                        game.phase == Phase.lost;
+                                    final colors = Theme.of(
+                                      context,
+                                    ).colorScheme;
+                                    final light =
+                                        colors.brightness == Brightness.light;
+                                    final medalColor = colors.secondary;
+                                    return TweenAnimationBuilder<double>(
+                                      tween: Tween(
+                                        begin: revealCollision ? .28 : .9,
+                                        end: .9,
+                                      ),
+                                      duration: const Duration(
+                                        milliseconds: 480,
+                                      ),
+                                      builder: (context, opacity, child) =>
+                                          ColoredBox(
+                                            color:
+                                                (light ? colors.surface : ink)
+                                                    .withValues(alpha: opacity),
+                                            child: child,
+                                          ),
+                                      child: Center(
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 32,
+                                          ),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                manualPause
+                                                    ? Icons.pause_circle_outline
+                                                    : game.phase == Phase.won
+                                                    ? Icons.auto_awesome
+                                                    : Icons.crisis_alert,
+                                                size: 52,
+                                                color: game.phase == Phase.lost
+                                                    ? colors.error
+                                                    : medalColor,
+                                              ),
+                                              const SizedBox(height: 20),
+                                              Text(
+                                                manualPause
+                                                    ? 'PAUSED'
+                                                    : game.hunt != null
+                                                    ? (game.phase == Phase.won
+                                                          ? 'HUNT CLEARED'
+                                                          : 'HUNT FAILED')
+                                                    : game.phase == Phase.won
+                                                    ? 'STAGE CLEARED'
+                                                    : game.endless
+                                                    ? 'ENDLESS RUN ENDED'
+                                                    : 'STAGE FAILED',
+                                                textAlign: TextAlign.center,
+                                                style: const TextStyle(
+                                                  fontSize: 27,
+                                                  fontWeight: FontWeight.w900,
+                                                  letterSpacing: 2,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 14),
+                                              if (!manualPause &&
+                                                  game.phase == Phase.won &&
+                                                  game.hunt == null)
+                                                Text(
+                                                  '${'★' * game.rating}${'☆' * (3 - game.rating)}',
+                                                  style: TextStyle(
+                                                    color: medalColor,
+                                                    fontSize: 38,
+                                                    letterSpacing: 6,
+                                                  ),
+                                                ),
+                                              if (!manualPause)
+                                                Text(
+                                                  game.hunt != null &&
+                                                          game.phase ==
+                                                              Phase.won
+                                                      ? '${game.rating == 2 ? 'Gold Star' : 'Clear Medal'}${game.reward > 0 ? '  ·  +${game.reward} gems' : ''}'
+                                                      : game.phase == Phase.won
+                                                      ? '+${game.reward} gems  ·  ${game.score} points'
+                                                      : '${game.failure}\n${game.endless ? 'Wave ${game.wave} · Best ${profile.bestWave}\n' : ''}${game.score} POINTS',
+                                                  textAlign: TextAlign.center,
+                                                  style: TextStyle(
+                                                    color: medalColor,
+                                                    height: 1.7,
+                                                    fontSize: 16,
+                                                  ),
+                                                ),
+                                              const SizedBox(height: 22),
+                                              if (manualPause) ...[
+                                                FilledButton(
+                                                  onPressed: togglePause,
+                                                  child: const Text('RESUME'),
+                                                ),
+                                                button(
+                                                  'BACK TO MAP',
+                                                  backToMap,
+                                                ),
+                                              ] else if (game.hunt != null) ...[
+                                                FilledButton(
+                                                  onPressed:
+                                                      game.phase == Phase.won &&
+                                                          game.huntNumber <
+                                                              huntPuzzles.length
+                                                      ? () => openHunt(
+                                                          game.huntNumber + 1,
+                                                        )
+                                                      : () => openHunt(
+                                                          game.huntNumber,
+                                                        ),
+                                                  child: Text(
+                                                    game.phase == Phase.won &&
+                                                            game.huntNumber <
+                                                                huntPuzzles
+                                                                    .length
+                                                        ? huntProgressionAdDue(
+                                                                game.huntNumber +
+                                                                    1,
+                                                              )
+                                                              ? 'NEXT HUNT · AD BREAK'
+                                                              : 'NEXT HUNT'
+                                                        : widget
+                                                                      .commerce
+                                                                      .campaignAd !=
+                                                                  null &&
+                                                              game.huntRetryAdDue(
+                                                                game.huntNumber,
+                                                              )
+                                                        ? 'REPLAY HUNT · AD BREAK'
+                                                        : 'REPLAY HUNT',
+                                                  ),
+                                                ),
+                                                button('ALL HUNTS', huntMenu),
+                                              ] else if (game.phase ==
+                                                  Phase.won) ...[
+                                                FilledButton(
+                                                  onPressed: busy
+                                                      ? null
+                                                      : () => openStage(
+                                                          game.level + 1,
+                                                        ),
+                                                  child: Text(
+                                                    profile.stagePrice(
+                                                              game.level + 1,
+                                                            ) ==
+                                                            0
+                                                        ? 'NEXT STAGE →'
+                                                        : 'NEXT STAGE · 5 💎',
+                                                  ),
+                                                ),
+                                                button(
+                                                  'REPLAY FOR STARS',
+                                                  () => game.startCampaign(
+                                                    game.level,
+                                                  ),
+                                                ),
+                                              ] else if (game.endless) ...[
+                                                if (!game.continued ||
+                                                    profile.testEdition)
+                                                  FilledButton(
+                                                    onPressed: busy
+                                                        ? null
+                                                        : rewardedContinue,
+                                                    child: Text(
+                                                      profile.fullAccess
+                                                          ? 'RESTORE 3 HEARTS'
+                                                          : 'WATCH AD · RESTORE 3 HEARTS',
+                                                    ),
+                                                  ),
+                                                OutlinedButton(
+                                                  onPressed: busy
+                                                      ? null
+                                                      : game.startEndless,
+                                                  child: const Text(
+                                                    'RESTART RUN',
+                                                  ),
+                                                ),
+                                              ] else ...[
+                                                FilledButton(
+                                                  onPressed: busy
+                                                      ? null
+                                                      : () => openStage(
+                                                          game.level,
+                                                        ),
+                                                  child: Text(
+                                                    shouldShowRetryAd(
+                                                          game.level,
+                                                        )
+                                                        ? 'RETRY · AD BREAK'
+                                                        : 'RETRY STAGE',
+                                                  ),
+                                                ),
+                                                if (stageSkipOffered)
+                                                  OutlinedButton(
+                                                    onPressed: busy
+                                                        ? null
+                                                        : watchAdToSkipStage,
+                                                    child: Text(
+                                                      busy
+                                                          ? 'LOADING AD…'
+                                                          : 'WATCH AD · SKIP STAGE',
+                                                    ),
+                                                  ),
+                                              ],
+                                              if (!manualPause) ...[
+                                                button(
+                                                  'BACK TO MAP',
+                                                  backToMap,
+                                                ),
+                                              ],
+                                              Text(
+                                                'BEST SCORE ${profile.bestScore}',
+                                                style: const TextStyle(
+                                                  fontSize: 10,
+                                                  color: Colors.white38,
+                                                ),
+                                              ),
+                                              if (profile.storageError != null)
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                        top: 12,
+                                                      ),
+                                                  child: Text(
+                                                    profile.storageError!,
+                                                    textAlign: TextAlign.center,
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      color: red,
+                                                    ),
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: stageToolbar(),
+                      ),
+                      Positioned(
+                        bottom: 0,
+                        left: 12,
+                        right: 12,
+                        child: stageActions(),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
       ),
     ),
   );
@@ -2580,11 +4231,209 @@ class WheelPreview extends CustomPainter {
   bool shouldRepaint(WheelPreview oldDelegate) => oldDelegate.wheel != wheel;
 }
 
+class _ArenaBackdrop extends CustomPainter {
+  const _ArenaBackdrop(this.theme, this.effect, {required this.clock});
+  final ArenaTheme theme;
+  final ArenaEffect effect;
+  final double clock;
+
+  @override
+  void paint(Canvas canvas, Size size) =>
+      draw(canvas, size, Paint(), theme, effect, clock);
+
+  static void draw(
+    Canvas canvas,
+    Size size,
+    Paint paint,
+    ArenaTheme theme,
+    ArenaEffect effect,
+    double clock, {
+    ui.Shader? background,
+  }) {
+    final bounds = Offset.zero & size;
+    paint
+      ..style = PaintingStyle.fill
+      ..maskFilter = null
+      ..color = Colors.white
+      ..shader = background ?? theme.gradient.createShader(bounds);
+    canvas.drawRect(bounds, paint);
+    paint.shader = null;
+    switch (effect) {
+      case ArenaEffect.still:
+        return;
+      case ArenaEffect.stars:
+      case ArenaEffect.drift:
+      case ArenaEffect.dust:
+        final drift = effect == ArenaEffect.drift;
+        final dust = effect == ArenaEffect.dust;
+        final dotColor = dust
+            ? gold
+            : drift
+            ? const Color(0xFF94C9EC)
+            : Colors.white;
+        for (var i = 0; i < (dust ? 36 : 55); i++) {
+          final x = (i * 137.51 / 420 + (drift ? clock * .018 : 0)) % 1;
+          final y =
+              (i * 93.17 / 760 +
+                  (drift
+                      ? clock * .035
+                      : dust
+                      ? -clock * .016
+                      : 0)) %
+              1;
+          paint.color = dotColor.withValues(
+            alpha: .16 + .18 * math.sin(i + clock * .6).abs(),
+          );
+          canvas.drawCircle(
+            Offset(x * size.width, y * size.height),
+            i % 3 == 0 ? (drift || dust ? 2.3 : 1.55) : 1,
+            paint,
+          );
+        }
+      case ArenaEffect.aurora:
+        final sway = math.sin(clock * .35) * .09;
+        for (var i = 0; i < 2; i++) {
+          final glow = Rect.fromCenter(
+            center: Offset(
+              size.width * (.25 + i * .5 + sway),
+              size.height * (.3 + i * .25),
+            ),
+            width: size.width * .8,
+            height: size.height * .54,
+          );
+          paint.shader = const RadialGradient(
+            colors: [Color(0x575FAEAE), Color(0x005FAEAE)],
+          ).createShader(glow);
+          canvas.drawOval(glow, paint);
+        }
+        paint.shader = null;
+      case ArenaEffect.rings:
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.7;
+        final center = Offset(size.width * .5, size.height * .38);
+        for (var i = 1; i <= 5; i++) {
+          final width = size.width * (.18 + i * .16);
+          paint.color = Colors.white.withValues(
+            alpha: .08 + .065 * math.sin(clock * .8 + i).abs(),
+          );
+          canvas.drawOval(
+            Rect.fromCenter(center: center, width: width, height: width * .66),
+            paint,
+          );
+        }
+      case ArenaEffect.comets:
+        paint
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = 1.4
+          ..color = const Color(0x6799CDE7);
+        for (var i = 0; i < 8; i++) {
+          final progress = (clock * .11 + i * .187) % 1;
+          final point = Offset(
+            size.width * ((i * .39 + progress * .52) % 1),
+            size.height * progress,
+          );
+          canvas.drawLine(point, point - const Offset(16, 25), paint);
+        }
+      case ArenaEffect.lattice:
+        paint
+          ..strokeWidth = 1
+          ..color = const Color(0x3679C8BD);
+        final offset = (clock * 9) % 38;
+        for (var x = offset - 38; x < size.width; x += 38) {
+          canvas.drawLine(Offset(x, 0), Offset(x, size.height), paint);
+        }
+        for (var y = offset - 38; y < size.height; y += 38) {
+          canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
+        }
+      case ArenaEffect.sweep:
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = 2.2
+          ..color = const Color(0x5980D7C4);
+        for (var i = 1; i <= 4; i++) {
+          final ring = Rect.fromCenter(
+            center: size.center(Offset.zero),
+            width: size.width * (.26 + i * .17),
+            height: size.height * (.16 + i * .16),
+          );
+          canvas.drawArc(ring, clock * .65 + i * .35, 1.1, false, paint);
+        }
+      case ArenaEffect.horizon:
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2;
+        final center = Offset(
+          size.width * .5,
+          size.height * (.78 + math.sin(clock * .5) * .04),
+        );
+        for (var i = 1; i <= 4; i++) {
+          paint.color = const Color(
+            0xFFD3AAEB,
+          ).withValues(alpha: .27 - i * .035);
+          canvas.drawOval(
+            Rect.fromCenter(
+              center: center,
+              width: size.width * (1 + i * .16),
+              height: size.height * (.13 + i * .13),
+            ),
+            paint,
+          );
+        }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ArenaBackdrop oldDelegate) =>
+      oldDelegate.theme != theme ||
+      oldDelegate.effect != effect ||
+      oldDelegate.clock != clock;
+}
+
+class _LiveArenaBackdrop extends CustomPainter {
+  _LiveArenaBackdrop(this.game)
+    : super(repaint: Listenable.merge([game.backdropFrame, game.profile]));
+  final OrbitGame game;
+  final Paint _paint = Paint();
+  Size? _size;
+  ArenaTheme? _theme;
+  ui.Shader? _gradient;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final theme = game.profile.activeArenaTheme;
+    if (_size != size || _theme != theme) {
+      _size = size;
+      _theme = theme;
+      _gradient = theme.gradient.createShader(Offset.zero & size);
+    }
+    _ArenaBackdrop.draw(
+      canvas,
+      size,
+      _paint,
+      theme,
+      game.profile.activeArenaEffect,
+      game.clock,
+      background: _gradient,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveArenaBackdrop oldDelegate) =>
+      oldDelegate.game != game;
+}
+
 class OrbitPainter extends CustomPainter {
   final OrbitGame game;
   final Paint _paint = Paint();
   final TextPainter _text = TextPainter(textDirection: TextDirection.ltr);
-  OrbitPainter(this.game) : super(repaint: game);
+  final _textCache = <(String, Color, double, bool), TextPainter>{};
+  static final _wheelShader = const RadialGradient(
+    colors: [Color(0xFF263953), Color(0xFF101A2E)],
+  ).createShader(const Rect.fromLTWH(-1, -1, 2, 2));
+  OrbitPainter(this.game)
+    : super(repaint: Listenable.merge([game, game.profile]));
   void line(Canvas c, Offset a, Offset b, Color color, double width) {
     _paint
       ..shader = null
@@ -2606,10 +4455,15 @@ class OrbitPainter extends CustomPainter {
     _paint
       ..shader = null
       ..style = PaintingStyle.fill
-      ..color = color
-      ..maskFilter = glow ? const MaskFilter.blur(BlurStyle.normal, 5) : null;
+      ..maskFilter = null;
+    if (glow) {
+      _paint.color = color.withValues(alpha: color.a * .22);
+      c.drawCircle(p, radius + 6, _paint);
+      _paint.color = color.withValues(alpha: color.a * .38);
+      c.drawCircle(p, radius + 3, _paint);
+    }
+    _paint.color = color;
     c.drawCircle(p, radius, _paint);
-    _paint.maskFilter = null;
   }
 
   void text(
@@ -2619,18 +4473,38 @@ class OrbitPainter extends CustomPainter {
     Color color,
     double size, {
     bool bold = false,
+    bool cache = true,
   }) {
-    _text.text = TextSpan(
-      text: value,
-      style: TextStyle(
-        color: color,
-        fontSize: size,
-        fontWeight: bold ? FontWeight.w900 : FontWeight.w500,
-        letterSpacing: 1.2,
-      ),
-    );
-    _text.layout();
-    _text.paint(c, position - Offset(_text.width / 2, _text.height / 2));
+    final key = (value, color, size, bold);
+    var painter = cache ? _textCache[key] : null;
+    if (painter == null) {
+      painter = cache ? TextPainter(textDirection: TextDirection.ltr) : _text;
+      painter.text = TextSpan(
+        text: value,
+        style: TextStyle(
+          color: color,
+          fontSize: size,
+          fontWeight: bold ? FontWeight.w900 : FontWeight.w500,
+          letterSpacing: 1.2,
+        ),
+      );
+      painter.layout();
+      if (cache) {
+        if (_textCache.length >= 48) {
+          _textCache.remove(_textCache.keys.first)?.dispose();
+        }
+        _textCache[key] = painter;
+      }
+    }
+    painter.paint(c, position - Offset(painter.width / 2, painter.height / 2));
+  }
+
+  void dispose() {
+    _text.dispose();
+    for (final painter in _textCache.values) {
+      painter.dispose();
+    }
+    _textCache.clear();
   }
 
   @override
@@ -2638,26 +4512,6 @@ class OrbitPainter extends CustomPainter {
     final g = game, center = game.center, r = game.radius;
     canvas.save();
     canvas.clipRect(Offset.zero & size);
-    _paint
-      ..shader = const RadialGradient(
-        colors: [Color(0xFF14203B), ink],
-        radius: .8,
-        center: Alignment(0, -.3),
-      ).createShader(Offset.zero & size)
-      ..style = PaintingStyle.fill;
-    canvas.drawRect(Offset.zero & size, _paint);
-    _paint.shader = null;
-    for (var i = 0; i < 55; i++) {
-      final x = (i * 137.51) % 420, y = (i * 93.17) % 760;
-      circle(
-        canvas,
-        Offset(x, y),
-        i % 3 == 0 ? 1 : .5,
-        Colors.white.withValues(
-          alpha: .08 + .08 * math.sin(i + g.clock * .6).abs(),
-        ),
-      );
-    }
     for (var i = 0; i < 5; i++) {
       _paint
         ..color = g.color.withValues(alpha: .035)
@@ -2753,10 +4607,12 @@ class OrbitPainter extends CustomPainter {
     circle(canvas, center, r + 5, trim.withValues(alpha: .15), glow: true);
     _paint
       ..style = PaintingStyle.fill
-      ..shader = RadialGradient(
-        colors: [const Color(0xFF263953), const Color(0xFF101A2E)],
-      ).createShader(Rect.fromCircle(center: center, radius: r));
-    canvas.drawCircle(center, r, _paint);
+      ..shader = _wheelShader;
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.scale(r);
+    canvas.drawCircle(Offset.zero, 1, _paint);
+    canvas.restore();
     _paint.shader = null;
     _paint
       ..style = PaintingStyle.stroke
@@ -2791,29 +4647,120 @@ class OrbitPainter extends CustomPainter {
         2,
       );
     }
+    if (g.showFirstShotHint) {
+      final ready = g.firstShotReady;
+      final guideColor = ready ? const Color(0xFF85FFAD) : Colors.white54;
+      final target = center + Offset(0, r);
+      if (ready) {
+        circle(
+          canvas,
+          target,
+          12,
+          guideColor.withValues(alpha: .35),
+          glow: true,
+        );
+        circle(canvas, target, 4, guideColor);
+        line(
+          canvas,
+          target + const Offset(0, 9),
+          const Offset(210, 490),
+          guideColor.withValues(alpha: .6),
+          2,
+        );
+      }
+      text(
+        canvas,
+        ready ? 'TAP NOW' : 'WAIT FOR THE GAP',
+        const Offset(210, 533),
+        guideColor,
+        15,
+        bold: true,
+      );
+    }
+    final crashAge = g.clock - g.lastCrash;
+    if (g.lastCrash >= 0 && crashAge < .45) {
+      final flash = Colors.white.withValues(alpha: 1 - crashAge / .45);
+      if (g.hitPin case (final start, final end)) {
+        line(canvas, start, end, flash, 7);
+        circle(canvas, end, 8, flash, glow: true);
+      }
+      if (g.hitShieldStart case final start?) {
+        _paint
+          ..color = flash
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 8;
+        canvas.drawArc(
+          Rect.fromCircle(center: center, radius: g.shieldRadius),
+          start,
+          g.stage.boss ? .48 : .36,
+          false,
+          _paint,
+        );
+      }
+    }
+    if (g.hunt case final hunt?) {
+      for (var index = 0; index < hunt.targets.length; index++) {
+        if (g.huntHits.contains(index)) continue;
+        final target = center + radial(g.angle + hunt.targets[index], r - 6);
+        final lit = !hunt.ordered || index == g.huntHits.length;
+        circle(canvas, target, 12, ink);
+        circle(canvas, target, 9, gold.withValues(alpha: lit ? 1 : .5));
+        if (hunt.ordered) {
+          text(canvas, '${index + 1}', target, ink, 10, bold: true);
+        } else {
+          circle(canvas, target, 3, ink);
+        }
+      }
+    }
     text(
       canvas,
-      '${g.arrowsToHit}',
+      '${g.hunt == null ? g.arrowsToHit : g.hunt!.targets.length - g.huntHits.length}',
       center - const Offset(0, 4),
       Colors.white,
       32,
       bold: true,
     );
-    text(canvas, 'ARROWS LEFT', center + const Offset(0, 24), g.color, 8);
+    text(
+      canvas,
+      g.hunt == null ? 'ARROWS LEFT' : 'TARGETS LEFT',
+      center + const Offset(0, 24),
+      g.color,
+      8,
+    );
     final motionName = switch (g.stage.motion) {
       Motion.constant => 'CONSTANT',
       Motion.pulse => 'PULSE',
-      Motion.reverse => 'FULL-FLIP REVERSE',
+      Motion.reverse => 'REVERSING WHEEL',
       Motion.staccato => 'STACCATO',
     };
-    final warning = g.stage.motion == Motion.reverse && g.time % 2.5 > 2.08;
-    text(
-      canvas,
-      warning ? '↔ REVERSAL INCOMING' : motionName,
-      const Offset(210, 115),
-      warning ? red : Colors.white38,
-      9,
-    );
+    final warning =
+        g.stage.motion == Motion.reverse &&
+        g.reverseTravel % tau > g.reverseWarningTravel;
+    if (g.stage.motion == Motion.reverse) {
+      final direction = g.reverseTravel < tau ? 1.0 : -1.0;
+      final cueRadius = r + 11;
+      final end = -math.pi / 2 + direction * .48;
+      final cueColor = warning
+          ? gold.withValues(alpha: .65 + .35 * math.sin(g.clock * 20).abs())
+          : trim.withValues(alpha: .8);
+      _paint
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3
+        ..color = cueColor;
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: cueRadius),
+        -math.pi / 2 - .48,
+        .96,
+        false,
+        _paint,
+      );
+      final tip = center + radial(end, cueRadius);
+      final tangent = radial(end + direction * math.pi / 2, 8);
+      final wing = radial(end, 4);
+      line(canvas, tip, tip - tangent + wing, cueColor, 3);
+      line(canvas, tip, tip - tangent - wing, cueColor, 3);
+    }
+    text(canvas, motionName, const Offset(210, 115), Colors.white38, 9);
     if (g.stage.phantom) {
       text(
         canvas,
@@ -2867,6 +4814,7 @@ class OrbitPainter extends CustomPainter {
         label.color.withValues(alpha: label.life.clamp(0.0, 1.0)),
         11,
         bold: true,
+        cache: false,
       );
     }
     if (g.fever > 0) {
@@ -2904,11 +4852,15 @@ void drawArrowHead(
   final paint = Paint()..color = skin.color.withValues(alpha: alpha);
   c.drawCircle(
     Offset.zero,
-    8,
-    Paint()
-      ..color = skin.color.withValues(alpha: alpha * .22)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+    10,
+    paint..color = skin.color.withValues(alpha: alpha * .08),
   );
+  c.drawCircle(
+    Offset.zero,
+    7,
+    paint..color = skin.color.withValues(alpha: alpha * .13),
+  );
+  paint.color = skin.color.withValues(alpha: alpha);
   final path = Path();
   switch (skin.shape) {
     case 0:
@@ -3011,6 +4963,51 @@ void drawArrowHead(
         }
       }
       path.close();
+      c.drawPath(path, paint);
+      break;
+    case 11:
+      paint
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5;
+      c.drawCircle(Offset.zero, 7, paint);
+      c.drawLine(const Offset(0, -10), const Offset(0, -5), paint);
+      c.drawLine(const Offset(0, 5), const Offset(0, 10), paint);
+      break;
+    case 12:
+      path
+        ..moveTo(0, -12)
+        ..lineTo(7, 0)
+        ..lineTo(3, -1)
+        ..lineTo(3, 8)
+        ..lineTo(-3, 8)
+        ..lineTo(-3, -1)
+        ..lineTo(-7, 0)
+        ..close();
+      c.drawPath(path, paint);
+      break;
+    case 13:
+      path
+        ..moveTo(5, -11)
+        ..quadraticBezierTo(-5, -6, -8, 5)
+        ..lineTo(-2, 3)
+        ..lineTo(2, 9)
+        ..quadraticBezierTo(8, 1, 5, -11)
+        ..close();
+      c.drawPath(path, paint);
+      break;
+    case 14:
+      path
+        ..moveTo(0, -12)
+        ..lineTo(4, -4)
+        ..lineTo(9, -3)
+        ..lineTo(5, 2)
+        ..lineTo(6, 7)
+        ..lineTo(0, 4)
+        ..lineTo(-6, 7)
+        ..lineTo(-5, 2)
+        ..lineTo(-9, -3)
+        ..lineTo(-4, -4)
+        ..close();
       c.drawPath(path, paint);
       break;
     default:
